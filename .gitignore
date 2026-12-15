@@ -1,0 +1,16 @@
+.DS_Store
+node_modules/
+dist/
+*.zip
+*.log
+.env*
+*.local.*
+**/.obsidian/
+**/.trash/
+**/data.json
+**/config.json
+**/authorization.header
+**/*.db*
+**/*.key
+**/*.pem
+*.md.bak

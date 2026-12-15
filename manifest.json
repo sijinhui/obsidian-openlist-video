@@ -1,0 +1,9 @@
+{
+  "id": "openlist-pilot",
+  "name": "OpenList 视频卡片",
+  "version": "0.4.0",
+  "minAppVersion": "1.15.0",
+  "description": "OpenList 视频卡片和播放记忆。通过 OpenList API 手动增量同步视频笔记，支持签名播放和按需封面。",
+  "author": "sijinhui",
+  "isDesktopOnly": true
+}

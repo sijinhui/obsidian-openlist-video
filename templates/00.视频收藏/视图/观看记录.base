@@ -1,0 +1,38 @@
+filters:
+  and:
+    - file.inFolder("00.视频收藏")
+    - file.ext == "md"
+    - note.openlist_id != null
+    - last_played != null
+formulas:
+  标题: if(title, title, file.name)
+  作者日期: author.toString() + "  ·  " + published.toString()
+  平台: platform
+views:
+  - type: dynamic-views-grid
+    name: 观看记录
+    order:
+      - formula.标题
+      - formula.作者日期
+      - formula.平台
+    sort:
+      - property: last_played
+        direction: DESC
+    titleProperty: formula.标题
+    subtitleProperty: formula.作者日期
+    subtitleLines: 1
+    subtitleColor: muted
+    imageProperty: note.cover
+    showFileImages: if-unavailable
+    imagePosition: top
+    imageFormat: cover
+    imageFit: crop
+    imageRatio: 0.5625
+    urlProperty: note.source
+    showNoteContentIfPropertyUnavailable: false
+    propertyNames: hide
+    cardSize: 260
+    cardGap: 22
+    cardBorderThickness: 0
+    cssClasses: ol-pilot
+    newView: false

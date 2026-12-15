@@ -1,0 +1,23 @@
+.ol-sync-now{grid-area:sync;justify-self:end;display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;font-size:13px!important;font-weight:600;border-radius:8px!important;box-shadow:none!important;background:color-mix(in srgb,#00aeec 13%,var(--background-primary))!important;color:var(--zj-sky)!important}
+.ol-sync-now:hover{background:color-mix(in srgb,#00aeec 23%,var(--background-primary))!important}
+.ol-sync-now svg{display:block;width:14px;height:14px}
+.ol-sync-modal{width:min(620px,93vw)}
+.ol-sync-modal .modal-content{font-size:14px;line-height:1.55}
+.ol-sync-scope{color:var(--text-muted);overflow-wrap:anywhere}
+.ol-sync-counts{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:16px}
+.ol-sync-counts>div{background:var(--background-secondary);border-radius:8px;padding:9px;text-align:center;color:var(--text-muted);font-size:12px}
+.ol-sync-counts strong{color:var(--text-normal);font-weight:650;font-variant-numeric:tabular-nums;font-size:22px}
+.ol-sync-counts>div:first-child strong{color:var(--color-blue)}.ol-sync-counts>div:last-child strong{color:var(--color-orange)}
+.ol-sync-lists{max-height:33vh;overflow:auto;overscroll-behavior:contain}
+.ol-sync-lists details{border-top:1px solid var(--background-modifier-border);padding-block:8px}
+.ol-sync-lists summary{cursor:pointer;font-weight:550}
+.ol-sync-lists details>div{overflow-wrap:anywhere;font-size:12px;padding:4px 12px;color:var(--text-muted)}
+.ol-sync-actions,.ol-sync-check{display:flex;gap:10px;align-items:center;margin-top:16px;flex-wrap:wrap;justify-content:flex-end}
+.ol-sync-check{color:var(--text-warning);justify-content:flex-start}
+.ol-sync-check[hidden],.ol-sync-actions button[hidden]{display:none!important}
+.ol-sync-check{display:grid;grid-template-columns:auto minmax(0,1fr);justify-content:start}
+.ol-sync-lists .ol-denied summary{color:var(--text-warning)}
+.ol-sync-lists .ol-denied p{margin:5px 0 8px;color:var(--text-muted);font-size:13px}
+.ol-sync-lists .ol-denied label{display:flex;align-items:center;gap:7px;overflow-wrap:anywhere;padding:5px 4px;cursor:pointer}
+.ol-sync-lists .ol-denied label:hover{background:var(--background-modifier-hover)}
+.ol-sync-lists .ol-denied input{flex-shrink:0}
