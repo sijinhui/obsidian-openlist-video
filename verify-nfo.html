@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>NFO parser fixtures</title>
+<pre id="result">Running…</pre>
+<script src="openlist.js"></script>
+<script>
+  const result = document.getElementById('result');
+  function equal(actual, expected) {
+    if (actual !== expected) {
+      result.textContent = `Failed: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`;
+      throw Error(result.textContent);
+    }
+  }
+  const clip = parseNfo(`<movie>
+    <title>示例 &amp; 测试</title><premiered>2025-01-23</premiered>
+    <actor><name>12345</name><role>作者昵称</role></actor>
+    <uniqueid type="bilibili">test</uniqueid>
+    <plot><![CDATA[第一行<br/><br><a href="https://example.com">链接文字</a>
+最后一行]]></plot>
+  </movie>`);
+  equal(clip.author, '作者昵称');
+  equal(clip.description, '第一行\n\n链接文字\n最后一行');
+  equal(clip.title, '示例 & 测试');
+  equal(clip.date, '2025-01-23');
+  const video = parseNfo(`<movie><writer>甲</writer><writer>乙</writer><writer>甲</writer>
+    <studio>平台</studio><director>丙</director><plot>甲 &amp; 乙<br/><a>资料</a></plot></movie>`);
+  equal(video.author, '甲、乙');
+  equal(video.description, '甲 & 乙\n资料');
+  equal(parseNfo('<movie><director>乙</director></movie>').author, '乙');
+  equal(parseNfo('<movie><actor><name>演员</name></actor></movie>').author, '');
+  equal(parseNfo('<episodedetails><plot/><outline>概要</outline></episodedetails>').description, '概要');
+  equal(parseNfo('<movie><plot>损坏</movie>'), null);
+  equal(parseNfo('<!DOCTYPE movie><movie/>'), null);
+  equal(parseNfo('<html><title>登录</title></html>'), null);
+  result.textContent = 'Passed: NFO authors, multiline summaries, link text, dates, malformed XML.';
+</script>

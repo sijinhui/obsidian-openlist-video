@@ -157,20 +157,22 @@ class LiveArtwork {
     }
   }
   async load(entry) {
-    const { id, m, abort } = entry, keys = this.credentials();
-    if (!keys[id]) return;
-    const source = new URL(m.source);
-    if (source.origin !== SERVER || !matchVideo(source.pathname)) return;
-    const path = decodeURIComponent(source.pathname), poster = keys['poster-' + id];
+    const { id, m, abort } = entry, path = videoPath(m);
+    const mobile = this.plugin.mobileMedia;
+    const { sign, poster } = mobile
+      ? await mobile.resolve(path, id)
+      : { sign: this.credentials()[id], poster: this.credentials()['poster-' + id] };
+    if (!sign || abort.signal.aborted) return;
     const sources = [];
     if (
       poster && poster.path?.replace(/\/[^/]+$/, '') === path.replace(/\/[^/]+$/, '') &&
       /\.(jpe?g|webp|png)$/i.test(poster.path)
     ) sources.push(['poster', (signal) => remoteImage(mediaURL(poster.path, poster.sign), signal)]);
-    sources.push(['frame', (signal) => nativeFrame(mediaURL(path, keys[id]), signal)], [
-      'thumb',
-      (signal) => remoteImage(mediaURL(path, keys[id], true), signal),
-    ]);
+    const frame = ['frame', (signal) => nativeFrame(mediaURL(path, sign), signal)];
+    const thumb = ['thumb', (signal) => remoteImage(mediaURL(path, sign, true), signal)];
+    // On phones avoid opening multiple video streams for gallery thumbnails.
+    if (mobile) sources.push(thumb);
+    else sources.push(frame, thumb);
     for (const [kind, fetcher] of sources) {
       if (abort.signal.aborted) return;
       const attempt = new AbortController(), cancel = () => attempt.abort();
@@ -194,10 +196,14 @@ class LiveArtwork {
     const keep = new Set();
     for (
       const el of document.querySelectorAll(
-        '.ol-pilot .card[data-path] .card-cover-wrapper,.nn-file[data-path] .nn-file-thumbnail',
+        '.ol-pilot .card[data-path] .card-cover-wrapper,.nn-file[data-path] .nn-file-thumbnail,' +
+        '.bases-cards-item .bases-cards-cover',
       )
     ) {
-      const filePath = el.closest('[data-path]')?.dataset.path;
+      const native = el.classList.contains('bases-cards-cover');
+      const filePath = native
+        ? el.closest('.bases-cards-item').querySelector('[data-property="formula.视频"] .internal-link')?.dataset.href
+        : el.closest('[data-path]')?.dataset.path;
       if (!filePath?.startsWith(FOLDER)) continue;
       const f = this.plugin.app.vault.getAbstractFileByPath(filePath);
       if (!f) continue;
@@ -205,7 +211,7 @@ class LiveArtwork {
       if (!validId(m?.openlist_id)) continue;
       this.watch(el, m);
       keep.add(el);
-      if (!el.classList.contains('card-cover-wrapper')) continue;
+      if (!native && !el.classList.contains('card-cover-wrapper')) continue;
       const duration = /^\d+:\d\d$/.test(m.duration) ? m.duration : '';
       const [min, sec] = duration.split(':').map(Number);
       const progress = m.watched

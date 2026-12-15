@@ -14,7 +14,7 @@ const rows = [{
   stamp: 'test1',
   sign: 'example',
 }];
-let skips = [], fail = false, reappear = false;
+let skips = [], fail = false, reappear = false, detail = {}, lastProbe;
 const fake = async (req) => {
   if (fail) throw Error('network failed');
   const res = { rows: [], mount: 'test', skips };
@@ -31,6 +31,7 @@ const fake = async (req) => {
     };
   }
   if (req.action === 'probe') {
+    lastProbe = req.files;
     return {
       ...res,
       rows: req.files.map((f) => ({
@@ -38,6 +39,7 @@ const fake = async (req) => {
         stream: { width: 1280, height: 720 },
         title: '测试影片',
         seconds: 10,
+        ...detail,
       })),
     };
   }
@@ -101,10 +103,49 @@ const apply = (p) => sync.apply(p, signal, () => {});
   assert.equal(docs.length, 1);
   assert.equal((await preview()).update.length, 0);
   docs[0].text += '保留此笔记';
+  const metadata = () => app.metadataCache.getFileCache(docs[0]).frontmatter;
+  const originalBody = docs[0].text.split('\n---\n')[1];
+  // Simulate an older note whose existing stamp already includes its sidecar.
+  rows[0].nfo = { path: '/media/测试目录/作者/test.nfo', sign: 'private-sign' };
+  detail = { nfoRead: true, author: '原作者', description: '第一行\n\n第二行 #标签' };
+  p = await preview();
+  assert.equal(p.update[0].nfoOnly, true);
+  assert.equal((await apply(p)).nfoRead, 1);
+  assert.equal(lastProbe[0].nfoOnly, true);
+  assert.equal(metadata().author, detail.author);
+  assert.equal(metadata().description, detail.description);
+  assert.equal(metadata().duration, '0:10');
+  assert(!docs[0].text.includes('private-sign'));
+  assert.equal((await preview()).update.length, 0);
+  rows[0].stamp = JSON.stringify(['video', null, ['test.nfo', 'changed']]);
+  detail = {};
+  assert.equal((await apply(await preview())).nfoFailed, 1);
+  assert.equal(metadata().description, '第一行\n\n第二行 #标签');
+  assert.equal(metadata().author, '原作者');
+  p = await preview();
+  assert.equal(p.update[0].nfoOnly, true);
+  detail = { nfoRead: true, nfoLocal: true, author: '新昵称', description: '更新的简介' };
+  assert.equal((await apply(p)).nfoLocal, 1);
+  assert.equal(metadata().author, '新昵称');
+  assert.equal(metadata().description, '更新的简介');
+  rows[0].stamp = JSON.stringify(['video', null, ['test.nfo', 'changed again']]);
+  p = await preview();
+  assert.equal(p.update[0].nfoOnly, true);
+  docs[0].text = docs[0].text.replace('新昵称', '手写作者').replace('更新的简介', '手写简介');
+  detail = { nfoRead: true, author: '另一个昵称', description: '另一个简介' };
+  await apply(p);
+  assert.equal(metadata().author, '手写作者');
+  assert.equal(metadata().description, '手写简介');
+  assert.equal(docs[0].text.split('\n---\n')[1], originalBody);
+  assert.equal((await preview()).update.length, 0);
+  delete rows[0].nfo;
+  detail = {};
   rows[0].path = '/media/测试目录/作者/renamed.mp4';
   rows[0].stamp = 'test2';
   await apply(await preview());
   assert.equal(docs.length, 1);
+  assert.equal(metadata().author, '手写作者');
+  assert.equal(metadata().description, '手写简介');
   assert(docs[0].text.includes('保留此笔记'));
   rows.length = 0;
   skips = [{ path: '/media/测试目录', reason: 'denied' }];
@@ -147,6 +188,6 @@ const apply = (p) => sync.apply(p, signal, () => {});
   assert.equal(trash.length, 1);
   assert(trash[0].text.includes('保留此笔记'));
   console.log(
-    'In-memory integration passed: preview only, import, no-op, move, permission denial, offline, reappeared, edited, open, recoverable trash.',
+    'In-memory integration passed: import, NFO backfill, retry, local fallback, manual edits, no-op, move, access errors, recoverable trash.',
   );
 })();

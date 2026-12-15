@@ -17,6 +17,8 @@ const {
   idFor,
   serverOrigin,
   mountRoot,
+  artwork,
+  readLocalNfo,
 } = new Function(
   'require',
   'SERVER',
@@ -24,7 +26,7 @@ const {
   'KEY',
   'validId',
   core +
-    '\nreturn {planSync,makeMeta,newNote,revisedNote,VideoSync,normalRoot,catalog,idFor,serverOrigin,mountRoot};',
+    '\nreturn {planSync,makeMeta,newNote,revisedNote,VideoSync,normalRoot,catalog,idFor,serverOrigin,mountRoot,artwork,readLocalNfo};',
 )(
   (n) => n === 'obsidian' ? classes : require(n),
   'https://media.example.com',
@@ -76,7 +78,7 @@ const meta = makeMeta({ id: n.id, it: item }, {
 });
 const note = newNote({ ...meta });
 let text = note.replace('"favorite":false', '"favorite":true') + '手写笔记。';
-let update = revisedNote(text, n, makeMeta(changes.update[0], { stream: {}, seconds: 0 }));
+let update = revisedNote(text, changes.update[0], { stream: {}, seconds: 0 });
 assert(
   update.includes('手写笔记。') && update.includes('"favorite":true') &&
     update.includes(encodeURIComponent('新名字')) && !update.includes('mock'),
@@ -94,3 +96,41 @@ assert.throws(() => normalRoot('/Movies2', mountRoot('/Movies')));
 const legacy = { ...n, stamp: '2:3:50:54:0:0', poster: false };
 assert.equal(plan([item], [legacy]).update.length, 0);
 assert.equal(plan([{ ...item, size: 55 }], [legacy]).update.length, 1);
+
+const video = { name: '例子.mp4' }, generic = { name: 'movie.nfo', sign: 'secret', size: 20 };
+const nfo = { ...generic, name: '例子.NFO', mtime: 10 };
+assert.equal(artwork([video, generic])(video.name).nfo, generic);
+assert.equal(artwork([video, generic, nfo])(video.name).nfo, nfo);
+assert.equal(artwork([video, generic, { name: '其他.mp4' }])(video.name).nfo, undefined);
+assert.equal(artwork([video, { ...nfo, size: 1048577 }])(video.name).nfo, undefined);
+const existing = { ...legacy, stamp: '2:3:50:54:20:10' };
+const it = { ...item, nfo };
+assert.equal(plan([it], [existing]).update[0].nfoOnly, true);
+assert.equal(plan([it], [legacy]).update[0].nfoOnly, true);
+assert.equal(plan([{ ...it, size: 55 }], [legacy]).update[0].nfoOnly, undefined);
+assert.equal(plan([it], [{ ...existing, nfoSynced: true }]).update.length, 0);
+const data = makeMeta({ it, id: n.id }, { nfoRead: true, author: '作者名', description: '简介\n链接文字' });
+assert.equal(data.author, '作者名');
+assert.equal(data.description, '简介\n链接文字');
+assert(!newNote(data).includes('secret'));
+
+(async () => {
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'openlist-nfo-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'media'));
+    fs.writeFileSync(path.join(dir, 'other.nfo'), 'test');
+    if (process.platform !== 'win32') {
+      fs.symlinkSync('../other.nfo', path.join(dir, 'media/link.nfo'));
+      const link = { path: '/media/link.nfo', size: 4 };
+      assert.equal(await readLocalNfo(link, root, path.join(dir, 'media')), null);
+    }
+    const file = { path: '/media/other.nfo', size: 5 };
+    assert.equal(await readLocalNfo(file, root, dir), null);
+    assert.equal(await readLocalNfo(file, '/other', dir), null);
+    await assert.rejects(readLocalNfo({ ...file, path: '/media/../other.nfo' }, root, dir));
+    console.log('Passed: NFO matching, older notes, metadata, local directory limits.');
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
+})();

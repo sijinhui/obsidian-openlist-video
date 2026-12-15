@@ -1,9 +1,92 @@
-const { Plugin, MarkdownRenderChild, Platform, setIcon, Notice } = require('obsidian');
+const { Plugin, MarkdownRenderChild, Platform, setIcon, Notice, SuggestModal } = require('obsidian');
 let SERVER = '';
 const FOLDER = '00.视频收藏/';
 let KEY = 'openlist-links-unconfigured';
 const linkKey = (origin) => 'openlist-links-' + idFor(origin);
 const validId = (value) => /^[0-9a-f]{16}$/.test(value);
+
+// NFO imports join names with "、". The author property can also be a YAML list.
+function videoAuthors(value) {
+  const names = (Array.isArray(value) ? value : [value])
+    .filter((v) => typeof v === 'string' || typeof v === 'number')
+    .flatMap((v) => String(v).split('、'))
+    .map((name) => name.trim()).filter(Boolean);
+  return [...new Set(names)];
+}
+
+async function revealAuthor(app, author, value) {
+  const navigator = app.plugins?.getPlugin?.('notebook-navigator')?.api;
+  if (!navigator?.propertyNodes?.buildValue || !navigator.navigation?.navigateToProperty) return false;
+  try {
+    const [leaf] = app.workspace.getLeavesOfType('notebook-navigator');
+    if (leaf && (leaf.getRoot().collapsed || !leaf.view.containerEl.offsetWidth)) {
+      await app.workspace.revealLeaf(leaf);
+    }
+    await navigator.whenReady?.();
+    const select = (name) => navigator.navigation.navigateToProperty(
+      navigator.propertyNodes.buildValue('author', name),
+    );
+    if (await select(author)) return true;
+    // Navigator can index a joined NFO credit as one property value.
+    if (typeof value === 'string' && value.includes('、')) return await select(value.trim());
+  } catch {
+    // The optional navigator may have been disabled while opening its pane.
+  }
+  return false;
+}
+
+function otherVideosByAuthor(app, author, currentId) {
+  const videos = [];
+  for (const file of app.vault.getMarkdownFiles()) {
+    if (!file.path.startsWith(FOLDER)) continue;
+    const m = app.metadataCache.getFileCache(file)?.frontmatter;
+    if (!validId(m?.openlist_id) || m.openlist_id === currentId) continue;
+    if (!videoAuthors(m.author).includes(author)) continue;
+    const title = String(m.title || file.basename);
+    videos.push({ file, title, meta: m });
+  }
+  return videos.sort((a, b) =>
+    String(b.meta.published || '').localeCompare(String(a.meta.published || '')) ||
+    a.title.localeCompare(b.title, 'zh-CN', { numeric: true })
+  );
+}
+
+class AuthorVideos extends SuggestModal {
+  constructor(app, author, videos) {
+    super(app);
+    this.videos = videos;
+    this.limit = videos.length;
+    this.setPlaceholder(`${author} 的其他视频（${videos.length}）· 搜索标题`);
+    this.emptyStateText = '没有匹配的视频';
+  }
+  getSuggestions(query) {
+    const search = query.trim().toLowerCase();
+    return search ? this.videos.filter((v) => v.title.toLowerCase().includes(search)) : this.videos;
+  }
+  renderSuggestion({ title, meta }, el) {
+    el.createDiv({ text: title });
+    const details = [meta.published, meta.duration, meta.platform, meta.观看状态].filter(Boolean);
+    if (details.length) el.createDiv({ cls: 'suggestion-note', text: details.join(' · ') });
+  }
+  async onChooseSuggestion({ file }, ev) {
+    try {
+      await this.app.workspace.getLeaf(ev.metaKey || ev.ctrlKey ? 'tab' : false).openFile(file);
+    } catch {
+      new Notice('无法打开视频笔记，请检查文件是否仍在收藏中。');
+    }
+  }
+}
+
+function videoPath(meta) {
+  if (!SERVER) throw Error('请在「设置 → OpenList 视频卡片」中配置服务地址和令牌。');
+  const source = new URL(meta.source);
+  const path = validatePath(decodeURIComponent(source.pathname));
+  if (
+    source.origin !== SERVER || source.username || source.password || source.search || source.hash ||
+    !path.startsWith(defaultRoot + '/') || !matchVideo(path)
+  ) throw Error('视频地址与本机设置不符，请检查服务地址和挂载路径。');
+  return path;
+}
 class Player extends MarkdownRenderChild {
   onunload() {
     const video = this.containerEl.querySelector('video');
@@ -107,7 +190,23 @@ module.exports = class OpenListPilot extends Plugin {
     SERVER = this.settings.server ? serverOrigin(this.settings.server) : '';
     defaultRoot = mountRoot(this.settings.mount || '/media');
     secretStore = this.app.secretStorage;
-    if (SERVER) KEY = linkKey(SERVER);
+    this.sharing = new VaultCredentials(this);
+    if (Platform.isDesktopApp) {
+      if (SERVER) KEY = linkKey(SERVER);
+      this.sharing.enabled = await this.sharing.adapter.exists(this.sharing.path).catch(() => false);
+    } else {
+      this.mobileMedia = new MobileMedia(this);
+      await this.mobileMedia.refresh();
+      this.registerDomEvent(document, 'visibilitychange', async () => {
+        if (document.hidden) return;
+        await this.mobileMedia.refresh();
+        this.art.refresh();
+      });
+      this.register(() => {
+        this.mobileMedia.reset();
+        temporarySession = undefined;
+      });
+    }
     this.playback = new NotePlayback(this);
     this.sync = new VideoSync(this);
     this.sync.init();
@@ -123,43 +222,72 @@ module.exports = class OpenListPilot extends Plugin {
       const child = new Player(el);
       ctx.addChild(child);
       const connect = this.makeDetails(child, el, file, meta, id);
-      let source, signature;
-      try {
-        source = new URL(meta.source);
-        if (
-          source.origin !== SERVER || source.username || source.password || source.search || source.hash ||
-          !decodeURIComponent(source.pathname).startsWith(defaultRoot + '/') || !matchVideo(source.pathname)
-        ) throw Error();
-        signature = JSON.parse(this.app.secretStorage.getSecret(KEY) || '{}')[id];
-      } catch {
-        return el.createDiv().setText('无法读取本机授权，请使用下方的 OpenList 链接。');
-      }
-      if (!signature) {
-        return el.createDiv().setText('此设备尚未配置播放签名，请通过下方链接登录 OpenList 观看。');
-      }
-      const video = el.createEl('video', {
-        cls: 'ol-pilot-player',
-        attr: { controls: '', playsinline: '', preload: 'none', 'aria-label': meta.title || '播放视频' },
-      });
-      video.setAttribute('referrerpolicy', 'no-referrer');
-      this.art.watch(video, meta);
-      child.register(() => this.art.drop(video));
-      child.registerDomEvent(video, 'loadedmetadata', () => el.querySelector('.ol-pilot-error')?.remove());
-      child.registerDomEvent(video, 'error', () => {
-        if (video.hasAttribute('src') && !el.querySelector('.ol-pilot-error')) {
-          el.createDiv({
-            cls: 'ol-pilot-error',
-            text: '视频加载失败，请检查内网连接或从下方打开 OpenList。',
-          });
+      let closed = false;
+      child.register(() => { closed = true; });
+      const status = el.createDiv({ cls: 'ol-media-status' });
+      const load = async (retry = false) => {
+        status.setText('正在获取播放签名…');
+        let url;
+        try {
+          if (retry) await this.mobileMedia?.refresh();
+          const path = videoPath(meta);
+          const sign = this.mobileMedia
+            ? (await this.mobileMedia.resolve(path, id)).sign
+            : this.art.credentials()[id];
+          if (!sign) throw Error('此设备尚未配置播放签名，请在电脑上执行增量同步。');
+          url = new URL(mediaURL(path, sign));
+          url.searchParams.set('client', 'obsidian');
+        } catch (e) {
+          if (closed) return;
+          status.setText(/^[\u4e00-\u9fff]/.test(e.message) ? e.message : '无法获取播放签名，请检查网络和授权。');
+          status.createEl('button', { text: '重试' }).onclick = () => load(true);
+          return;
         }
-      });
-      const link = new URL('/d' + source.pathname, SERVER);
-      link.searchParams.set('sign', signature);
-      link.searchParams.set('client', 'obsidian');
-      connect(video);
-      video.src = link.href;
-      this.playback.track(child, video, file, meta);
+        if (closed) return;
+        status.remove();
+        this.mountVideo(child, el, file, meta, connect, url.href);
+      };
+      load();
     });
+    this.observeCards();
+  }
+  mountVideo(child, el, file, meta, connect, url) {
+    const video = el.createEl('video', {
+      cls: 'ol-pilot-player',
+      attr: { controls: '', playsinline: '', preload: 'none', 'aria-label': meta.title || '播放视频' },
+    });
+    video.setAttribute('referrerpolicy', 'no-referrer');
+    this.art.watch(video, meta);
+    child.register(() => this.art.drop(video));
+    child.registerDomEvent(video, 'loadedmetadata', () => el.querySelector('.ol-pilot-error')?.remove());
+    let renewed = false;
+    child.registerDomEvent(video, 'error', async () => {
+      if (this.mobileMedia && !renewed && video.hasAttribute('src')) {
+        renewed = true;
+        try {
+          const path = videoPath(meta);
+          const { sign } = await this.mobileMedia.resolve(path, meta.openlist_id, true);
+          if (!video.hasAttribute('src')) return;
+          if (sign !== new URL(video.src).searchParams.get('sign')) {
+            video.src = mediaURL(path, sign);
+            return;
+          }
+        } catch {
+          // Keep the original OpenList link accessible if renewal also failed.
+        }
+      }
+      if (video.hasAttribute('src') && !el.querySelector('.ol-pilot-error')) {
+        el.createDiv({
+          cls: 'ol-pilot-error',
+          text: '视频加载失败，请检查内网连接或从下方打开 OpenList。',
+        });
+      }
+    });
+    connect(video);
+    video.src = url;
+    this.playback.track(child, video, file, meta);
+  }
+  observeCards() {
     let timer;
     const refresh = () => {
       clearTimeout(timer);
@@ -167,7 +295,8 @@ module.exports = class OpenListPilot extends Plugin {
     };
     this.register(() => clearTimeout(timer));
     this.app.workspace.onLayoutReady(refresh);
-    const tiles = '.ol-pilot .card[data-path],.nn-file[data-path],.card-cover-wrapper,.nn-file-thumbnail';
+    const tiles = '.ol-pilot .card[data-path],.nn-file[data-path],.card-cover-wrapper,.nn-file-thumbnail,' +
+      '.bases-cards-item,.bases-cards-cover,.bases-cards-item .internal-link[data-href]';
     const rerender = new MutationObserver((records) => {
       if (
         records.some((r) =>
@@ -183,7 +312,7 @@ module.exports = class OpenListPilot extends Plugin {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-path'],
+      attributeFilter: ['data-path', 'data-href'],
     });
     this.register(() => rerender.disconnect());
     this.registerEvent(this.app.metadataCache.on('resolved', refresh));
@@ -194,19 +323,35 @@ module.exports = class OpenListPilot extends Plugin {
   }
   makeDetails(child, el, file, meta, id) {
     const bar = el.createDiv({ cls: 'ol-info' });
-    const badge = (icon, text, style = '') => {
+    const badge = (icon, text, style = '', tag = 'span') => {
       if (!text) return;
-      const x = bar.createSpan({ cls: 'ol-chip ' + style });
+      const x = bar.createEl(tag, { cls: 'ol-chip ' + style });
       if (icon) setIcon(x.createSpan(), icon);
       x.createSpan({ text: String(text) });
+      return x;
     };
     badge('tv-minimal-play', meta.platform, 'ol-platform');
-    badge('user-round', meta.author, 'ol-author');
+    for (const author of videoAuthors(meta.author)) {
+      const button = badge('user-round', author, 'ol-author', 'button');
+      button.setAttribute('aria-label', `查看「${author}」的视频`);
+      setIcon(button.createSpan(), 'chevron-right');
+      child.registerDomEvent(button, 'click', async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (await revealAuthor(this.app, author, meta.author)) return;
+        const videos = otherVideosByAuthor(this.app, author, id);
+        if (videos.length) new AuthorVideos(this.app, author, videos).open();
+        else new Notice(`收藏中暂无「${author}」的其他视频。`);
+      });
+    }
     badge('calendar', meta.published);
     badge('timer', meta.duration);
     badge(meta.画幅 === '竖屏' ? 'smartphone' : 'monitor', meta.画幅);
     badge(null, meta.resolution);
     badge(null, meta.codec);
+    if (typeof meta.description === 'string' && meta.description.trim()) {
+      el.createDiv({ cls: 'ol-description', text: meta.description });
+    }
     const controls = el.createDiv({ cls: 'ol-actions' });
     const state = { ...meta };
     const save = async (changes) => {

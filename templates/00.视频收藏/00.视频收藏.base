@@ -7,9 +7,23 @@ formulas:
   标题: if(title, title, file.name)
   作者日期: author.toString() + "  ·  " + published.toString()
   平台: platform
+  视频: file.asLink(if(title, title, file.name))
 views:
-  - type: dynamic-views-grid
+  - type: cards
     name: 全部视频
+    order:
+      - formula.视频
+      - formula.作者日期
+      - formula.平台
+    sort:
+      - property: 入库时间
+        direction: DESC
+    image: note.cover
+    imageFit: cover
+    imageAspectRatio: 0.5625
+    cardSize: 180
+  - type: dynamic-views-grid
+    name: 全部视频 · Dynamic Views
     order:
       - formula.标题
       - formula.作者日期

@@ -150,10 +150,13 @@
 .ol-video-detail .inline-title {font-size:1.55em;line-height:1.36;letter-spacing:.01em;margin-bottom:.35em}
 .ol-video-detail .ol-info,.ol-video-detail .ol-actions {display:flex;gap:7px 9px;flex-wrap:wrap;align-items:center;line-height:1.45}
 .ol-video-detail .ol-info {margin:6px 0 14px}
+.ol-video-detail .ol-description {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;font-size:.95em;margin:0 0 12px}
 .ol-video-detail .ol-chip,.ol-video-detail button.ol-action {display:inline-flex;align-items:center;gap:5px;border:0;box-shadow:none;white-space:normal;font-size:13px;font-weight:500;border-radius:7px;color:var(--text-muted);background:var(--background-secondary);padding:4px 8px;min-height:26px;height:auto}
 .ol-video-detail .ol-chip svg,.ol-video-detail .ol-action svg {width:15px;height:15px;vertical-align:middle;display:block}
 .ol-video-detail .ol-platform {color:light-dark(#bb2a5c,#ff90b1);background:color-mix(in srgb,#f16092 13%,transparent)}
 .ol-video-detail .ol-author,.ol-video-detail button.ol-action[aria-pressed=true],.ol-video-detail button.ol-resume {color:light-dark(#007ba6,#5ed2ff);background:color-mix(in srgb,#00aeec 12%,transparent)}
+.ol-video-detail button.ol-author {cursor:pointer;max-width:100%;overflow-wrap:anywhere}
+.ol-video-detail button.ol-author:is(:hover,:focus-visible) {background:color-mix(in srgb,#00aeec 22%,transparent)}
 .ol-video-detail button.ol-action {cursor:pointer;padding:7px 11px;font-weight:570;color:var(--text-normal)}
 .ol-video-detail button.ol-action:hover {background:var(--background-modifier-hover)}
 .ol-video-detail button.ol-action[aria-pressed=true]:first-child {color:light-dark(#b67200,#ffcb76);background:color-mix(in srgb,#e8a61c 13%,transparent)}
@@ -175,3 +178,28 @@
 .ol-pilot .card-cover-wrapper[data-ol-art]::before{z-index:2;background-image:linear-gradient(#ff6699,#ff6699),var(--ol-loaded-image);background-position:left bottom,50% 33%;background-size:var(--ol-progress,0%) 3px,cover;background-repeat:no-repeat}
 .ol-pilot .card-cover-wrapper[data-ol-art] .card-cover img{visibility:hidden}
 .nn-file .nn-file-thumbnail[data-ol-art] img{content:var(--ol-loaded-image)!important}
+
+/* The built-in Cards view uses a background image for the placeholder. */
+.bases-cards-cover[data-ol-art] {
+  background-image: linear-gradient(#ff6699,#ff6699), var(--ol-loaded-image) !important;
+  background-size: var(--ol-progress,0%) 3px, cover !important;
+  background-position: left bottom, 50% 33% !important;
+  background-repeat: no-repeat;
+}
+.bases-cards-cover[data-ol-duration] {position:relative}
+.bases-cards-cover[data-ol-duration]:not([data-ol-duration=""])::after {
+  content: attr(data-ol-duration);
+  position:absolute;
+  right:6px;
+  bottom:6px;
+  font-size:12px;
+  line-height:1.6;
+  color:white;
+  background:#111a;
+  padding:0 6px;
+  border-radius:5px;
+  pointer-events:none;
+}
+.ol-media-status {color:var(--text-muted);font-size:.9em}
+.ol-media-status button {margin-inline-start:8px}
+.is-mobile .ol-video-detail button:is(.ol-action,.ol-author) {min-height:40px}

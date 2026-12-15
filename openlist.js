@@ -1,12 +1,102 @@
 // Only the API client gets the account token. Media requests use single-file signatures.
 const AUTH_KEY = 'openlist-api-session';
-let secretStore;
+let secretStore, temporarySession;
 function storedSession(origin, store = secretStore) {
+  if (temporarySession?.origin === origin) return temporarySession;
   if (!store?.isEncryptionAvailable?.()) return null;
   const raw = store?.getSecret(AUTH_KEY);
   if (!raw) return null;
   const data = JSON.parse(raw);
   return data.origin === origin && typeof data.token === 'string' && data.token ? data : null;
+}
+
+// Only the desktop writes the optional vault copy. Never include local NFO paths.
+class VaultCredentials {
+  constructor(plugin) {
+    this.adapter = plugin.app.vault.adapter;
+    this.path = plugin.manifest.dir + '/openlist-credentials.json';
+  }
+  async read() {
+    this.enabled = await this.adapter.exists(this.path);
+    if (!this.enabled) return null;
+    const data = JSON.parse(await this.adapter.read(this.path));
+    if (!SERVER || data.origin !== SERVER || data.mount !== defaultRoot || !data.token ||
+      typeof data.token !== 'string' || !data.signs || typeof data.signs !== 'object') {
+      throw Error('共享授权与当前服务不符，请等待同步完成。');
+    }
+    return data;
+  }
+  async publish() {
+    if (!Platform.isDesktopApp) throw Error('请在电脑上设置共享授权。');
+    const session = storedSession(SERVER);
+    if (!session) throw Error('请先在电脑上测试连接并保存令牌。');
+    const signs = JSON.parse(secretStore.getSecret(KEY) || '{}');
+    const data = { origin: SERVER, mount: defaultRoot, token: session.token, signs };
+    await this.adapter.write(this.path, JSON.stringify(data));
+    this.enabled = true;
+  }
+  async disable() {
+    if (!Platform.isDesktopApp) throw Error('请在电脑上关闭共享授权。');
+    if (await this.adapter.exists(this.path)) await this.adapter.remove(this.path);
+    this.enabled = false;
+  }
+}
+
+// Reuse synced signatures first. For missing or expired signatures, share a
+// short-lived directory listing among visible cards and the player.
+class MobileMedia {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.directories = new Map();
+    this.controller = new AbortController();
+  }
+  reset() {
+    this.controller.abort();
+    this.controller = new AbortController();
+    this.directories.clear();
+  }
+  async refresh() {
+    try {
+      this.shared = await this.plugin.sharing.read();
+    } catch {
+      this.shared = null;
+      new Notice('共享授权尚未就绪，请等待 iCloud 同步完成后重试。');
+    }
+    this.reset();
+  }
+  async resolve(path, id, force = false) {
+    const signs = this.shared?.signs;
+    if (!force && signs?.[id]) return { sign: signs[id], poster: signs['poster-' + id] };
+    const root = this.plugin.sync.root;
+    if (!under(validatePath(path), root) || !matchVideo(path)) {
+      throw Error('视频不在当前扫描目录内，请检查插件设置。');
+    }
+    const session = this.shared || storedSession(SERVER);
+    if (!session) throw Error('请等待 iCloud 同步共享授权，或在「设置 → OpenList 视频卡片」中配置连接。');
+    const dir = path.slice(0, path.lastIndexOf('/')), name = path.slice(dir.length + 1);
+    const { signal } = this.controller;
+    let entry = this.directories.get(dir);
+    if (!entry || force || entry.expires <= Date.now()) {
+      const files = clientFor(session, root, signal).then((client) => listAll(client, dir))
+        .then((items) => ({ items: new Map(items.map((f) => [f.name, f])), find: artwork(items) }));
+      entry = { files, expires: Date.now() + 60000 };
+      this.directories.set(dir, entry);
+      if (this.directories.size > 8) this.directories.delete(this.directories.keys().next().value);
+      files.catch(() => {
+        if (this.directories.get(dir) === entry) this.directories.delete(dir);
+      });
+    }
+    const files = await entry.files;
+    if (signal.aborted) throw Error('连接已更改，请重试。');
+    const video = files.items.get(name);
+    if (video?.is_dir || !video?.sign) throw Error('找不到视频或播放签名，请检查文件和访问权限。');
+    const { image } = files.find(name);
+    if (signs) signs[id] = video.sign;
+    return {
+      sign: video.sign,
+      poster: image && { path: dir + '/' + image.name, sign: image.sign },
+    };
+  }
 }
 function validatePath(s) {
   if (
@@ -174,7 +264,8 @@ function artwork(files) {
       }
       if (image) break;
     }
-    const nfo = byName.get(stem + '.nfo');
+    const key = stem + '.nfo';
+    const nfo = byName.has(key) ? byName.get(key) : count === 1 && byName.get('movie.nfo');
     return { image, nfo: nfo?.sign && nfo.size > 0 && nfo.size <= 1048576 ? nfo : undefined };
   };
 }
@@ -277,35 +368,88 @@ async function reviewCatalog(client, root, paths) {
   }
   return { mount: client.mount, rows };
 }
-async function probeVideo(it, signal) {
+function parseNfo(xml) {
+  if (/<!DOCTYPE/i.test(xml)) return null;
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const root = doc.documentElement;
+  if (doc.querySelector('parsererror') || !/^(movie|episodedetails|musicvideo|video)$/i.test(root.localName)) {
+    return null;
+  }
+  const children = (node, key) => [...node.children].filter((c) => c.localName.toLowerCase() === key);
+  const text = (node, key) => children(node, key)[0]?.textContent.trim() || '';
+  const value = (key) => text(root, key);
+  const names = (key) => children(root, key).map((c) => text(c, 'name') || c.textContent.trim()).filter(Boolean);
+  let authors = ['author', 'writer', 'artist', 'director', 'credits'].map(names).find((a) => a.length);
+  if (!authors) {
+    // Bilibili exports put the numeric UID in name and the display name in role.
+    const bilibili = children(root, 'bilibiliid').length ||
+      children(root, 'uniqueid').some((c) => c.getAttribute('type')?.toLowerCase() === 'bilibili');
+    authors = children(root, 'actor').map((actor) => {
+      const name = text(actor, 'name'), role = text(actor, 'role');
+      if (/^(up主|作者|uploader|creator)$/i.test(role)) return name;
+      if (/^\d+$/.test(name) && role) return role;
+      return bilibili ? name : '';
+    }).filter(Boolean);
+  }
+  for (const br of root.querySelectorAll('br, BR')) br.replaceWith('\n');
+  const plot = ['plot', 'description', 'outline', 'review', 'biography'].map(value).find(Boolean) || '';
+  // Keep text and paragraph breaks without rendering remote HTML in the vault.
+  const description = plot.replace(/<br\s*\/?>|<\/p>/gi, '\n')
+    .replace(/<\/?(?:a|b|i|em|strong|span|p)\b[^>]*>/gi, '')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/g, '&').replace(/\r\n?/g, '\n').trim();
+  return {
+    nfoRead: true,
+    title: value('title'),
+    date: value('premiered').match(/^\d{4}-\d\d-\d\d$/)?.[0],
+    author: [...new Set(authors)].join('、'),
+    description,
+  };
+}
+async function readRemoteNfo(nfo, signal) {
+  const controller = new AbortController(), stop = () => controller.abort();
+  signal.addEventListener('abort', stop, { once: true });
+  const timer = setTimeout(stop, 7000);
+  try {
+    const res = await fetch(mediaURL(nfo.path, nfo.sign), {
+      signal: controller.signal,
+      redirect: 'error',
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+    });
+    if (!res.ok || Number(res.headers.get('content-length')) > 1048576) return null;
+    const xml = await res.text();
+    return xml.length <= 1048576 ? parseNfo(xml) : null;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
+  }
+}
+async function readLocalNfo(nfo, root, directory, signal) {
+  const fs = require('fs').promises, path = require('path');
+  if (!path.isAbsolute(directory) || !under(validatePath(nfo.path), root) ||
+    !/\.nfo$/i.test(nfo.path) || nfo.size <= 0 || nfo.size > 1048576) return null;
+  const base = await fs.realpath(directory);
+  const target = path.join(base, nfo.path.slice(root.length + 1));
+  // Only accept a regular, matching sidecar, with no symlinks along the relative path.
+  if (await fs.realpath(target) !== target) return null;
+  const stat = await fs.stat(target);
+  if (!stat.isFile() || stat.size !== nfo.size) return null;
+  return parseNfo(await fs.readFile(target, { encoding: 'utf8', signal }));
+}
+async function probeVideo(it, signal, root, directory) {
   const out = { path: it.path, stamp: it.stamp, stream: {} };
+  if (signal.aborted) throw Error('已停止。');
   if (it.nfo) {
-    const controller = new AbortController(), stop = () => controller.abort();
-    signal.addEventListener('abort', stop, { once: true });
-    const timer = setTimeout(stop, 7000);
-    try {
-      const res = await fetch(mediaURL(it.nfo.path, it.nfo.sign), {
-        signal: controller.signal,
-        redirect: 'error',
-        cache: 'no-store',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
-      });
-      if (res.ok && Number(res.headers.get('content-length')) <= 1048576) {
-        const xml = await res.text();
-        if (xml.length <= 1048576) {
-          const doc = new DOMParser().parseFromString(xml, 'application/xml');
-          out.title = doc.querySelector('title')?.textContent;
-          out.date = doc.querySelector('premiered')?.textContent?.match(/^\d{4}-\d\d-\d\d$/)?.[0];
-        }
-      }
-    } catch {
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', stop);
+    let fields = await readRemoteNfo(it.nfo, signal).catch(() => null);
+    if (!fields && directory && !signal.aborted) {
+      fields = await readLocalNfo(it.nfo, root, directory, signal).catch(() => null);
+      if (fields) out.nfoLocal = true;
     }
+    Object.assign(out, fields);
   }
   if (signal.aborted) throw Error('已停止。');
+  if (it.nfoOnly) return out;
   const v = document.createElement('video');
   v.preload = 'metadata';
   v.muted = true;
@@ -335,12 +479,18 @@ async function probeVideo(it, signal) {
   return out;
 }
 async function catalog(request, notify, signal) {
-  const client = await clientFor(storedSession(SERVER), request.root, signal);
+  const session = storedSession(SERVER);
+  const client = await clientFor(session, request.root, signal);
   if (request.action === 'scan') return listCatalog(client, request.root, notify);
   if (request.action === 'review') return reviewCatalog(client, request.root, request.paths);
   if (request.action === 'probe') {
     const rows = [];
-    for (const file of request.files) rows.push(await probeVideo(file, signal));
+    const directory = session.nfoRoot === request.root ? session.nfoDirectory : undefined;
+    const probe = (file) => probeVideo(file, signal, request.root, directory);
+    const limit = request.files.every((file) => file.nfoOnly) ? 4 : 1;
+    for (let i = 0; i < request.files.length; i += limit) {
+      rows.push(...await Promise.all(request.files.slice(i, i + limit).map(probe)));
+    }
     return { mount: client.mount, rows };
   }
   throw Error('未知请求。');

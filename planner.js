@@ -1,15 +1,29 @@
 // Pure comparison, also used by the fixture tests. All paths are decoded OpenList paths.
 const under = (path, root) => path === root || path.startsWith(root + '/');
 // Preserve unmodified 0.3.x notes. OpenList does not expose local filesystem IDs.
+function matchesLegacyMedia(note, item) {
+  return /^\d+:\d+:\d+:/.test(note.stamp) && note.size === item.size && note.mtime === item.mtime &&
+    note.poster === !!item.poster;
+}
 function matchesStamp(note, item) {
   if (note.stamp === item.stamp) return true;
-  if (
-    !/^\d+:\d+:\d+:/.test(note.stamp) || note.size !== item.size || note.mtime !== item.mtime ||
-    note.poster !== !!item.poster
-  ) return false;
+  if (!matchesLegacyMedia(note, item)) return false;
   const fields = note.stamp.split(':');
   return Number(fields[4]) === (item.nfo?.size || 0) &&
     Math.floor(Number(fields[5])) === (item.nfo?.mtime || 0);
+}
+function sameMedia(note, item) {
+  if (matchesLegacyMedia(note, item)) return true;
+  const stamp = note.stamp, next = item.stamp;
+  // Catalog stamps contain [video, poster, nfo]. Older versions used a different format.
+  if (typeof stamp !== 'string' || !stamp.startsWith('[') || !next.startsWith('[')) return false;
+  try {
+    const a = JSON.parse(stamp), b = JSON.parse(next);
+    return a.length === 3 && b.length === 3 && a[0] === b[0] &&
+      JSON.stringify(a[1]) === JSON.stringify(b[1]);
+  } catch {
+    return false;
+  }
 }
 function planSync({ root, items, notes, skips, signs, idFor }) {
   const add = [],
@@ -83,8 +97,12 @@ function planSync({ root, items, notes, skips, signs, idFor }) {
     }
     matched.add(it.path);
     const row = { it, n, id: n.id };
-    if (!n.managed || !matchesStamp(n, it) || n.path !== it.path) update.push(row);
-    else if (
+    const samePath = n.managed && n.path === it.path;
+    const unchanged = samePath && matchesStamp(n, it);
+    if (!unchanged || (it.nfo && !n.nfoSynced)) {
+      if (it.nfo && samePath && (unchanged || sameMedia(n, it))) row.nfoOnly = true;
+      update.push(row);
+    } else if (
       signs[n.id] !== it.sign || signs['poster-' + n.id]?.sign !== it.poster?.sign ||
       signs['poster-' + n.id]?.path !== it.poster?.path
     ) renew.push(row);

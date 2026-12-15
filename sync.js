@@ -63,6 +63,8 @@ function localNotes(app) {
       managed,
       identity: m.openlist_identity,
       stamp: m.openlist_stamp,
+      nfoSynced: /^v1:/.test(m.openlist_nfo),
+      nfoPending: /^pending:/.test(m.openlist_nfo),
       size: m.openlist_size,
       mtime: m.入库时间,
       poster: m.openlist_poster,
@@ -72,8 +74,33 @@ function localNotes(app) {
   }
   return notes;
 }
-function makeMeta(row, d) {
+function folderAuthor(path) {
+  const parts = path.split('/').slice(0, -1);
+  return parts.length > 3 ? parts.at(-1) : parts[2] || 'NAS';
+}
+// Store only fingerprints so edits can be detected without duplicating long descriptions.
+function nfoFields(it, d, old = {}, previousPath = it.path) {
+  const [, authorHash, descriptionHash] = String(old.openlist_nfo || '').split(':');
+  const fields = { author: old.author || folderAuthor(it.path) };
+  if (!it.nfo) return fields;
+  const automatic = (value, hash) => !value || (hash && typeof value === 'string' && idFor(value) === hash);
+  const useAuthor = d.author && (automatic(old.author, authorHash) ||
+    (!authorHash && old.author === folderAuthor(previousPath)));
+  if (useAuthor) fields.author = d.author;
+  if (d.description && automatic(old.description, descriptionHash)) fields.description = d.description;
+  fields.openlist_nfo = [
+    d.nfoRead ? 'v1' : 'pending',
+    useAuthor ? idFor(d.author) : authorHash,
+    fields.description ? idFor(fields.description) : descriptionHash,
+  ].join(':');
+  return fields;
+}
+function makeMeta(row, d, old = {}) {
   const { it, id } = row, parts = it.path.split('/'), base = parts.pop().replace(/\.[^.]+$/, '');
+  const fields = nfoFields(it, d, old, row.n?.path);
+  if (row.nfoOnly) {
+    return { ...fields, openlist_stamp: it.stamp, openlist_identity: it.identity };
+  }
   const clean = (s) =>
     String(s).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<')
       .replace(/&gt;/g, '>').replace(/[\x00-\x1f]/g, ' ').trim();
@@ -82,11 +109,10 @@ function makeMeta(row, d) {
     len = Math.round(Number(d.seconds)),
     day = new Date(it.mtime * 1000 + 28800000).toISOString().slice(0, 10);
   const platform = parts[2] || 'NAS';
-  const author = parts.length > 3 ? parts.at(-1) : platform;
   return {
     title,
     platform,
-    author,
+    ...fields,
     published: d.date || day,
     duration: Number.isFinite(len) && len > 0
       ? Math.floor(len / 60) + ':' + String(len % 60).padStart(2, '0')
@@ -137,8 +163,11 @@ function readMapped(text, n) {
   ) throw Error('笔记映射已变化，请重新预览。');
   return [old, match[2]];
 }
-function revisedNote(text, n, m) {
+function revisedNote(text, row, detail) {
+  const { n } = row;
   const [old, body] = readMapped(text, n);
+  const m = makeMeta(row, detail, old);
+  if (row.nfoOnly) return `---\n${stringifyYaml({ ...old, ...m }).trimEnd()}\n---${body}`;
   const updatedBody = body.replace(
     '[在 OpenList 中打开 ↗](' + old.source.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')',
     '[在 OpenList 中打开 ↗](' + m.source + ')',
@@ -147,7 +176,6 @@ function revisedNote(text, n, m) {
     ...old,
     ...m,
     title: old.title || m.title,
-    author: old.author || m.author,
     published: old.published || m.published,
   };
   if (!m.codec && old.codec) merged.codec = old.codec;
@@ -184,7 +212,7 @@ class VideoSync {
   }
   attach() {
     for (const [header, btn] of this.buttons) {
-      if (!header.isConnected || !header.parentElement?.querySelector('.ol-pilot')) {
+      if (!header.isConnected || !header.parentElement?.querySelector('.ol-pilot,.bases-cards-container')) {
         btn.remove();
         this.buttons.delete(header);
       }
@@ -268,13 +296,14 @@ class VideoSync {
     };
   }
   async write(row, detail) {
-    const { n, id } = row, m = makeMeta(row, detail), vault = this.app.vault;
+    const { n, id } = row, vault = this.app.vault;
     if (n) {
       if (n.file.path !== n.where || !n.file.path.startsWith(FOLDER)) {
         throw Error('笔记位置已变，请重新预览。');
       }
-      await vault.process(n.file, (t) => revisedNote(t, n, m));
+      await vault.process(n.file, (t) => revisedNote(t, row, detail));
     } else {
+      const m = makeMeta(row, detail);
       let category = cleanName(m.platform);
       if (['视图', '附件'].includes(category)) category = '视频 · ' + category;
       const directory = FOLDER + category;
@@ -288,13 +317,30 @@ class VideoSync {
       await vault.create(name, newNote(m));
     }
   }
-  async apply(plan, signal, notify, limit = Infinity, selected = new Set()) {
+  async apply(...args) {
+    try {
+      return await this.applyChanges(...args);
+    } finally {
+      // A cancelled sync can still have committed earlier batches.
+      if (this.plugin.sharing?.enabled) {
+        try {
+          await this.plugin.sharing.publish();
+        } catch {
+          new Notice('未能更新共享授权，请检查 iCloud 目录写入权限。');
+        }
+      }
+    }
+  }
+  async applyChanges(plan, signal, notify, limit = Infinity, selected = new Set()) {
     if (this.root !== plan.root || Date.now() - plan.created > 600000) {
       throw Error('预览已过期，请重新扫描。');
     }
     const { root, mount } = plan, signs = JSON.parse(this.app.secretStorage.getSecret(KEY) || '{}');
-    const tasks = [...plan.update, ...plan.add].slice(0, limit);
-    let changed = 0, removed = 0, posters = 0;
+    // Unreadable sidecars must not monopolize the first 50 slots on every sync.
+    const retry = (r) => r.nfoOnly && r.n.nfoPending;
+    const tasks = [...plan.update.filter((r) => !retry(r)), ...plan.add, ...plan.update.filter(retry)]
+      .slice(0, limit);
+    let changed = 0, removed = 0, posters = 0, nfoRead = 0, nfoLocal = 0, nfoFailed = 0;
     const ensure = () => {
       if (signal.aborted) throw Error('已停止。');
       if (this.root !== root) throw Error('范围已改变，请重新预览。');
@@ -311,7 +357,7 @@ class VideoSync {
       const batch = tasks.slice(i, i + 12);
       notify(`正在读取视频信息　${i} / ${tasks.length}`);
       const reply = await catalog(
-        { action: 'probe', root, files: batch.map((r) => r.it) },
+        { action: 'probe', root, files: batch.map((r) => r.nfoOnly ? { ...r.it, nfoOnly: true } : r.it) },
         null,
         signal,
       );
@@ -324,7 +370,12 @@ class VideoSync {
       saveKeys();
       for (let j = 0; j < batch.length; j++) {
         ensure();
-        await this.write(batch[j], reply.rows[j]);
+        if (!retry(batch[j]) || reply.rows[j].nfoRead) await this.write(batch[j], reply.rows[j]);
+        if (batch[j].it.nfo) {
+          if (reply.rows[j].nfoLocal) nfoLocal++;
+          if (reply.rows[j].nfoRead) nfoRead++;
+          else nfoFailed++;
+        }
         if (batch[j].it.poster) posters++;
         changed++;
         notify(`正在写入视频笔记　${changed} / ${tasks.length}`);
@@ -395,7 +446,7 @@ class VideoSync {
       }
     }
     this.plugin.art?.refresh();
-    return { changed, removed, posters, folders, retained: candidates.length - removed };
+    return { changed, removed, posters, nfoRead, nfoLocal, nfoFailed, folders, retained: candidates.length - removed };
   }
 }
 class SyncSettings extends PluginSettingTab {
@@ -414,7 +465,9 @@ class SyncSettings extends PluginSettingTab {
     addConnectionSettings(this, el);
     el.createEl('p', {
       text:
-        '手动增量同步才会扫描 NAS，播放时按需加载媒体。未授权目录、隐藏项、系统回收站和符号链接会跳过。视频原件不受影响。',
+        !this.plugin.mobileMedia
+          ? '手动增量同步才会扫描 NAS，播放时按需加载媒体。未授权目录、隐藏项、系统回收站和符号链接会跳过。视频原件不受影响。'
+          : '请在电脑上增量同步视频笔记。手机自动读取共享授权，也可以单独验证连接。',
     });
   }
 }
@@ -481,9 +534,10 @@ class SyncDialog extends Modal {
       const jobs = [...p.update, ...p.add];
       if (jobs.length) {
         const posters = jobs.filter(({ it }) => it.poster).length;
+        const nfos = jobs.filter(({ it }) => it.nfo).length;
         el.createDiv({
           cls: 'ol-sync-scope',
-          text: `封面预览　匹配原图 ${posters}　按需取帧 ${jobs.length - posters}`,
+          text: `封面预览　匹配原图 ${posters}　按需取帧 ${jobs.length - posters}　匹配 NFO ${nfos}`,
         });
       }
       const area = el.createDiv({ cls: 'ol-sync-lists' });
@@ -590,6 +644,12 @@ class SyncDialog extends Modal {
       if (r.changed) {
         el.createEl('p', {
           text: `封面来源　原图 ${r.posters}　按需取帧 ${r.changed - r.posters}`,
+        });
+      }
+      if (r.nfoRead || r.nfoFailed) {
+        el.createEl('p', {
+          text: `已读取 ${r.nfoRead} 份 NFO` + (r.nfoLocal ? `，其中本机补读 ${r.nfoLocal} 份。` : '。') +
+            (r.nfoFailed ? `${r.nfoFailed} 份读取失败，保留已有信息，下次同步重试。` : ''),
         });
       }
       if (r.folders) el.createEl('p', { text: `已移走 ${r.folders} 个空分类目录。` });
