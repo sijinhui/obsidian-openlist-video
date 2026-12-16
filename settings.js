@@ -84,6 +84,7 @@ function addConnectionSettings(tab, el) {
           mount: base,
           root: scope,
           autoplay: plugin.settings.autoplay !== false,
+          autoplayNext: plugin.settings.autoplayNext === true,
         };
         if (temporary) temporarySession = session;
         else secretStore.setSecret(AUTH_KEY, JSON.stringify(session));

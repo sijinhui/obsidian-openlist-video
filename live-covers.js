@@ -194,12 +194,12 @@ class LiveArtwork {
   }
   reconcile() {
     const keep = new Set();
-    for (
-      const el of document.querySelectorAll(
-        '.ol-pilot .card[data-path] .card-cover-wrapper,.nn-file[data-path] .nn-file-thumbnail,' +
-        '.bases-cards-item .bases-cards-cover',
-      )
-    ) {
+    const covers = [
+      '.ol-pilot .card[data-path] .card-cover-wrapper',
+      '.bases-cards-item .bases-cards-cover',
+      notebookNavigator.coverSelector,
+    ].join(',');
+    for (const el of document.querySelectorAll(covers)) {
       const native = el.classList.contains('bases-cards-cover');
       const filePath = native
         ? el.closest('.bases-cards-item').querySelector('[data-property="formula.视频"] .internal-link')?.dataset.href

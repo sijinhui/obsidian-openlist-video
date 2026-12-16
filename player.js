@@ -5,6 +5,39 @@ let KEY = 'openlist-links-unconfigured';
 const linkKey = (origin) => 'openlist-links-' + idFor(origin);
 const validId = (value) => /^[0-9a-f]{16}$/.test(value);
 
+// Leave the formula in place so Bases can update or recycle the original value.
+const bylineFields = [
+  `.bases-cards-item:has([data-property="formula.视频"] .internal-link[data-href^="${FOLDER}"]) ` +
+    '[data-property="formula.作者日期"] .bases-cards-line',
+  `.ol-pilot .card[data-path^="${FOLDER}"] .card-subtitle .property-value-wrapper`,
+].join(',');
+function renderCardBylines(root, lines) {
+  const keep = new Set();
+  for (const field of root.querySelectorAll(bylineFields)) {
+    const match = field.textContent.match(/^(.*?)\s*·\s*(\d{4}-\d{2}-\d{2})\s*$/u);
+    if (!match) continue;
+    keep.add(field);
+    let line = lines.get(field);
+    if (!line) {
+      const doc = field.ownerDocument;
+      line = doc.createElement('div');
+      line.className = 'ol-card-byline';
+      line.append(doc.createElement('span'), doc.createElement('time'));
+      lines.set(field, line);
+    }
+    if (line.nextElementSibling !== field) field.before(line);
+    const [author, date] = line.children;
+    const name = match[1].trim();
+    if (author.textContent !== name) author.textContent = author.title = name;
+    if (date.textContent !== match[2]) date.textContent = date.dateTime = match[2];
+  }
+  for (const [field, line] of lines) {
+    if (keep.has(field)) continue;
+    line.remove();
+    lines.delete(field);
+  }
+}
+
 // NFO imports join names with "、". The author property can also be a YAML list.
 function videoAuthors(value) {
   const names = (Array.isArray(value) ? value : [value])
@@ -12,27 +45,6 @@ function videoAuthors(value) {
     .flatMap((v) => String(v).split('、'))
     .map((name) => name.trim()).filter(Boolean);
   return [...new Set(names)];
-}
-
-async function revealAuthor(app, author, value) {
-  const navigator = app.plugins?.getPlugin?.('notebook-navigator')?.api;
-  if (!navigator?.propertyNodes?.buildValue || !navigator.navigation?.navigateToProperty) return false;
-  try {
-    const [leaf] = app.workspace.getLeavesOfType('notebook-navigator');
-    if (leaf && (leaf.getRoot().collapsed || !leaf.view.containerEl.offsetWidth)) {
-      await app.workspace.revealLeaf(leaf);
-    }
-    await navigator.whenReady?.();
-    const select = (name) => navigator.navigation.navigateToProperty(
-      navigator.propertyNodes.buildValue('author', name),
-    );
-    if (await select(author)) return true;
-    // Navigator can index a joined NFO credit as one property value.
-    if (typeof value === 'string' && value.includes('、')) return await select(value.trim());
-  } catch {
-    // The optional navigator may have been disabled while opening its pane.
-  }
-  return false;
 }
 
 function otherVideosByAuthor(app, author, currentId) {
@@ -87,6 +99,31 @@ function videoPath(meta) {
   ) throw Error('视频地址与本机设置不符，请检查服务地址和挂载路径。');
   return path;
 }
+
+// Match the default gallery's newest-first order within the note's folder.
+function nextVideoNote(app, file, meta) {
+  if (!file.parent || !file.path.startsWith(FOLDER)) return;
+  const names = new Intl.Collator('zh-CN', { numeric: true });
+  const compare = (a, b) => b.time - a.time || names.compare(a.file.name, b.file.name) ||
+    a.file.path.localeCompare(b.file.path);
+  const current = { file, time: Number(meta.入库时间) || 0 };
+  let next;
+  for (const sibling of file.parent.children) {
+    if (sibling === file || sibling.extension !== 'md') continue;
+    const info = app.metadataCache.getFileCache(sibling)?.frontmatter;
+    if (!validId(info?.openlist_id) || info.openlist_id === meta.openlist_id) continue;
+    const candidate = { file: sibling, time: Number(info.入库时间) || 0 };
+    if (compare(candidate, current) <= 0 || (next && compare(candidate, next) >= 0)) continue;
+    try {
+      videoPath(info);
+      next = candidate;
+    } catch {
+      // Ignore notes that cannot be played with this OpenList connection.
+    }
+  }
+  return next?.file;
+}
+
 class Player extends MarkdownRenderChild {
   onunload() {
     const video = this.containerEl.querySelector('video');
@@ -133,6 +170,7 @@ class NotePlayback {
       this.players.delete(video);
     });
     child.registerDomEvent(video, 'play', () => {
+      this.finishing = null;
       for (const other of this.players.keys()) if (other !== video && !other.paused) other.pause();
       if (this.isCurrent(video)) this.started = true;
     });
@@ -145,7 +183,34 @@ class NotePlayback {
       video.isConnected && video.clientWidth > 0 && video.clientHeight > 0 &&
       !video.closest('.markdown-embed,.internal-embed,.popover,.hover-popover');
   }
-  schedule() {
+  async playNext(video, saved) {
+    if (this.plugin.settings.autoplayNext !== true || !this.isCurrent(video)) return;
+    const leaf = this.workspace.activeLeaf;
+    const { file, meta } = this.players.get(video);
+    // Saving progress can rebuild the player. Track the active note across that render.
+    this.finishing = video;
+    const ok = await saved;
+    if (this.finishing !== video) return;
+    this.finishing = null;
+    if (!ok || this.closed || this.plugin.settings.autoplayNext !== true ||
+      this.workspace.activeLeaf !== leaf || leaf.view.file !== file) return;
+    const app = this.plugin.app;
+    const current = app.metadataCache.getFileCache(file)?.frontmatter;
+    if (current?.openlist_id !== meta.openlist_id) return;
+    const next = nextVideoNote(app, file, current);
+    if (!next) return;
+    try {
+      await leaf.openFile(next);
+      if (this.workspace.activeLeaf === leaf && leaf.view.file === next) this.schedule(true);
+    } catch {
+      new Notice('无法打开下一篇视频笔记，请检查文件是否仍在收藏中。');
+    }
+  }
+  canStart() {
+    return !this.closed && !this.started && (this.plugin.settings.autoplay !== false ||
+      (this.continuing && this.plugin.settings.autoplayNext === true));
+  }
+  schedule(continuing = false) {
     if (this.closed) return;
     const leaf = this.workspace.activeLeaf;
     const file = leaf?.view.file;
@@ -153,14 +218,17 @@ class NotePlayback {
       this.leaf = leaf;
       this.file = file;
       this.started = false;
+      this.finishing = null;
+      this.continuing = false;
       for (const video of this.players.keys()) if (!video.paused) video.pause();
     }
+    if (continuing) this.continuing = true;
     clearTimeout(this.timer);
-    if (this.started || this.plugin.settings.autoplay === false) return;
+    if (!this.canStart()) return;
     this.timer = setTimeout(() => this.start(), 120);
   }
   async start() {
-    if (this.closed || this.started || this.plugin.settings.autoplay === false) return;
+    if (!this.canStart()) return;
     const video = [...this.players.keys()].find((v) => this.isCurrent(v));
     if (!video) return;
     this.started = true;
@@ -210,6 +278,7 @@ module.exports = class OpenListPilot extends Plugin {
     this.playback = new NotePlayback(this);
     this.sync = new VideoSync(this);
     this.sync.init();
+    notebookNavigator.register(this);
     this.art = new LiveArtwork(this);
     this.register(() => this.art.destroy());
     this.registerMarkdownCodeBlockProcessor('openlist-video', (code, el, ctx) => {
@@ -288,6 +357,14 @@ module.exports = class OpenListPilot extends Plugin {
     this.playback.track(child, video, file, meta);
   }
   observeCards() {
+    const root = this.app.workspace.containerEl;
+    const lines = new Map();
+    this.register(() => {
+      for (const line of lines.values()) line.remove();
+      lines.clear();
+    });
+    // Format visible cards before paint, without waiting for cover loading to settle.
+    this.app.workspace.onLayoutReady(() => renderCardBylines(root, lines));
     let timer;
     const refresh = () => {
       clearTimeout(timer);
@@ -295,20 +372,25 @@ module.exports = class OpenListPilot extends Plugin {
     };
     this.register(() => clearTimeout(timer));
     this.app.workspace.onLayoutReady(refresh);
-    const tiles = '.ol-pilot .card[data-path],.nn-file[data-path],.card-cover-wrapper,.nn-file-thumbnail,' +
-      '.bases-cards-item,.bases-cards-cover,.bases-cards-item .internal-link[data-href]';
+    const tiles = [
+      '.ol-pilot .card[data-path],.card-cover-wrapper',
+      '.bases-cards-item,.bases-cards-cover,.bases-cards-item .internal-link[data-href]',
+      notebookNavigator.tileSelector,
+    ].join(',');
     const rerender = new MutationObserver((records) => {
-      if (
-        records.some((r) =>
-          r.type === 'attributes'
-            ? r.target.matches(tiles)
-            : [...r.addedNodes, ...r.removedNodes].some((e) =>
-              e.nodeType === 1 && (e.matches(tiles) || e.querySelector(tiles))
-            )
-        )
-      ) refresh();
+      const changed = records.some((r) =>
+        r.type === 'attributes'
+          ? r.target.matches(tiles)
+          : [...r.addedNodes, ...r.removedNodes].some((e) =>
+            e.nodeType === 1 && (e.matches(tiles) || e.querySelector(tiles))
+          )
+      );
+      if (changed || records.some(r => r.target.closest?.(
+        '[data-property="formula.作者日期"] .bases-cards-line, .card-subtitle .property-value-wrapper',
+      ))) renderCardBylines(root, lines);
+      if (changed) refresh();
     });
-    rerender.observe(this.app.workspace.containerEl, {
+    rerender.observe(root, {
       childList: true,
       subtree: true,
       attributes: true,
@@ -338,7 +420,7 @@ module.exports = class OpenListPilot extends Plugin {
       child.registerDomEvent(button, 'click', async (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        if (await revealAuthor(this.app, author, meta.author)) return;
+        if (await notebookNavigator.revealAuthor(this.app, author, meta.author)) return;
         const videos = otherVideosByAuthor(this.app, author, id);
         if (videos.length) new AuthorVideos(this.app, author, videos).open();
         else new Notice(`收藏中暂无「${author}」的其他视频。`);
@@ -364,8 +446,10 @@ module.exports = class OpenListPilot extends Plugin {
             front.观看状态 = front.watched ? '已看完' : front.progress > 0 ? '观看中' : '未观看';
           }
         });
+        return true;
       } catch {
         new Notice('视频状态保存失败，请检查笔记是否可写。');
+        return false;
       }
     };
     const buttons = [];
@@ -432,9 +516,10 @@ module.exports = class OpenListPilot extends Plugin {
           watched: finished,
           progress: finished ? 0 : Math.round(position * 10) / 10,
         };
-        save(patch);
+        const saved = save(patch);
         buttons.forEach((fn) => fn());
         showResume();
+        return saved;
       };
       child.registerDomEvent(resume, 'click', async (ev) => {
         ev.preventDefault();
@@ -462,7 +547,10 @@ module.exports = class OpenListPilot extends Plugin {
           savePosition();
         }
       });
-      child.registerDomEvent(video, 'ended', () => savePosition(true));
+      child.registerDomEvent(video, 'ended', () => {
+        const saved = savePosition(true);
+        if (saved) return this.playback.playNext(video, saved);
+      });
       child.saveBeforeUnload = () => {
         if (played && Number.isFinite(video.currentTime)) position = video.currentTime;
         savePosition(video.ended);

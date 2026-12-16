@@ -104,6 +104,9 @@ const apply = (p) => sync.apply(p, signal, () => {});
   assert.equal((await preview()).update.length, 0);
   docs[0].text += '保留此笔记';
   const metadata = () => app.metadataCache.getFileCache(docs[0]).frontmatter;
+  assert(!Object.hasOwn(metadata(), 'tags'));
+  docs[0].text = docs[0].text.replace(/^---\n.+\n/, () =>
+    '---\n' + JSON.stringify({ ...metadata(), tags: ['自定义'] }) + '\n');
   const originalBody = docs[0].text.split('\n---\n')[1];
   // Simulate an older note whose existing stamp already includes its sidecar.
   rows[0].nfo = { path: '/media/测试目录/作者/test.nfo', sign: 'private-sign' };
@@ -112,6 +115,7 @@ const apply = (p) => sync.apply(p, signal, () => {});
   assert.equal(p.update[0].nfoOnly, true);
   assert.equal((await apply(p)).nfoRead, 1);
   assert.equal(lastProbe[0].nfoOnly, true);
+  assert.deepEqual(metadata().tags, ['自定义']);
   assert.equal(metadata().author, detail.author);
   assert.equal(metadata().description, detail.description);
   assert.equal(metadata().duration, '0:10');
@@ -146,6 +150,7 @@ const apply = (p) => sync.apply(p, signal, () => {});
   assert.equal(docs.length, 1);
   assert.equal(metadata().author, '手写作者');
   assert.equal(metadata().description, '手写简介');
+  assert.deepEqual(metadata().tags, ['自定义']);
   assert(docs[0].text.includes('保留此笔记'));
   rows.length = 0;
   skips = [{ path: '/media/测试目录', reason: 'denied' }];

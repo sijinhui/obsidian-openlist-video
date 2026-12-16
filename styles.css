@@ -167,17 +167,98 @@
 .ol-video-detail .ol-fields{margin-inline-start:auto;order:5}
 .ol-video-detail a.external-link{font-size:.9em}
 .ol-video-detail h2{font-size:1.1em;border-top:1px solid var(--background-modifier-border);padding-top:16px}
-[data-property-node="key:author"] .nn-navitem-name,[data-property-node="key:platform"] .nn-navitem-name{font-size:0!important}
-[data-property-node="key:author"] .nn-navitem-name::after{content:'作者';font-size:14px}
-[data-property-node="key:platform"] .nn-navitem-name::after{content:'平台';font-size:14px}
-.nn-file[data-path^="00.视频收藏/"] .nn-file-thumbnail{border-radius:8px;overflow:hidden}
-.nn-file[data-path^="00.视频收藏/"] .nn-file-thumbnail img {object-fit:cover;object-position:center 33%}
 .ol-pilot .ol-progress{position:absolute;z-index:3;inset:auto 0 0;height:3px;background:#ff6699;pointer-events:none}
 
 /* Keep the generic SVG below artwork, controls and duration. */
 .ol-pilot .card-cover-wrapper[data-ol-art]::before{z-index:2;background-image:linear-gradient(#ff6699,#ff6699),var(--ol-loaded-image);background-position:left bottom,50% 33%;background-size:var(--ol-progress,0%) 3px,cover;background-repeat:no-repeat}
 .ol-pilot .card-cover-wrapper[data-ol-art] .card-cover img{visibility:hidden}
-.nn-file .nn-file-thumbnail[data-ol-art] img{content:var(--ol-loaded-image)!important}
+
+/* Video credit and full publication date in both gallery renderers. */
+.ol-card-byline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: color-mix(in srgb, var(--text-muted) 72%, var(--text-faint));
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  white-space: nowrap;
+  text-align: start;
+}
+.ol-card-byline > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ol-card-byline > span:not(:empty)::before {
+  content: "UP";
+  display: inline-block;
+  vertical-align: 1px;
+  margin-inline-end: 5px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  padding: 0 2px;
+  font: 600 9px/11px system-ui;
+}
+.ol-card-byline > time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--text-faint) 62%, var(--text-muted));
+}
+.ol-card-byline + .bases-cards-line,
+.ol-card-byline + .property-value-wrapper,
+.bases-cards-property:has(> .ol-card-byline) > .bases-cards-label {
+  display: none !important;
+}
+.bases-cards-property > .ol-card-byline {padding-inline: 8px}
+.ol-pilot .card-subtitle:has(> .ol-card-byline) {
+  height: auto;
+  max-height: none;
+  -webkit-line-clamp: unset;
+}
+
+/* Bases positions cards absolutely. Reuse the three default fields' existing
+   space without changing the virtual grid's card heights or custom orders. */
+.bases-cards-item:has(> .bases-cards-cover + [data-property="formula.视频"] +
+  [data-property="formula.作者日期"] + [data-property="formula.平台"]:last-child):has(.ol-card-byline) {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) 42px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding-bottom: 12px;
+  & > .bases-cards-cover {position: relative}
+  & > .bases-cards-property:not([data-property="formula.平台"]) {
+    position: static;
+    height: auto !important;
+  }
+  & .mod-title .bases-cards-line {
+    height: auto;
+    padding: 0 8px;
+    margin-top: 5px;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 21px;
+  }
+  & .mod-title .internal-link {white-space: normal}
+  & .ol-card-byline {gap: 6px}
+  & > [data-property="formula.平台"] {
+    inset: auto 0 12px auto !important;
+    max-width: calc(100% - 88px);
+    height: 18px !important;
+  }
+  & [data-property="formula.平台"] .bases-cards-label {display: none}
+  & [data-property="formula.平台"] .bases-cards-line {
+    padding: 0 8px 0 2px;
+    height: 18px;
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--text-muted);
+  }
+}
 
 /* The built-in Cards view uses a background image for the placeholder. */
 .bases-cards-cover[data-ol-art] {
@@ -203,3 +284,35 @@
 .ol-media-status {color:var(--text-muted);font-size:.9em}
 .ol-media-status button {margin-inline-start:8px}
 .is-mobile .ol-video-detail button:is(.ol-action,.ol-author) {min-height:40px}
+
+/* Notebook Navigator · property labels and sidebar thumbnails */
+[data-property-node="key:author"] .nn-navitem-name,[data-property-node="key:platform"] .nn-navitem-name{font-size:0!important}
+[data-property-node="key:author"] .nn-navitem-name::after{content:'作者';font-size:14px}
+[data-property-node="key:platform"] .nn-navitem-name::after{content:'平台';font-size:14px}
+.nn-file[data-path^="00.视频收藏/"] .nn-file-thumbnail{border-radius:8px;overflow:hidden}
+.nn-file[data-path^="00.视频收藏/"] .nn-file-thumbnail img {object-fit:cover;object-position:center 33%}
+.nn-file .nn-file-thumbnail[data-ol-art] img{content:var(--ol-loaded-image)!important}
+
+/* Override Navigator's inline inherited color only for Douyin. */
+.nn-folder[data-path="00.视频收藏/抖音"] :is(.nn-navitem-icon, .nn-navitem-name) {
+  color: #000 !important;
+}
+.theme-dark .nn-folder[data-path="00.视频收藏/抖音"] :is(.nn-navitem-icon, .nn-navitem-name) {
+  color: #fff !important;
+}
+
+/* Platform icons from iconfont.cn, adapted for monochrome display.
+   46344563 莎士比亚的十四行诗 · 18166694 myicon图标库-可免费商用_不用私信 · 37884957 __黎家_家杰__
+   See icons/platforms/README.md for credits. */
+.nn-folder[data-path="00.视频收藏/哔哩哔哩视频"] .nn-navitem-icon > svg {
+  background-color: currentColor;
+  mask: url("icons/platforms/bilibili.svg") center / contain no-repeat;
+}
+.nn-folder[data-path="00.视频收藏/抖音"] .nn-navitem-icon > svg {
+  background-color: currentColor;
+  mask: url("icons/platforms/douyin.svg") center / contain no-repeat;
+}
+.nn-folder[data-path="00.视频收藏/小红书"] .nn-navitem-icon > svg {
+  background-color: currentColor;
+  mask: url("icons/platforms/xiaohongshu.svg") center / contain no-repeat;
+}

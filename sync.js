@@ -141,7 +141,6 @@ function newNote(m) {
     ...m,
     clipped: isoDay(),
     cover: '[[00.视频收藏/附件/视频.svg]]',
-    tags: ['video', 'OpenList'],
     favorite: false,
     watch_later: false,
     watched: false,
@@ -211,17 +210,22 @@ class VideoSync {
     this.active.open();
   }
   attach() {
+    // Only the toolbar spans both directories. Video notes stay under FOLDER.
+    const headers = new Set();
+    for (const { view } of this.app.workspace.getLeavesOfType('bases')) {
+      const path = view.file?.path;
+      if (!path?.startsWith(FOLDER) && !path?.startsWith('01.视频视图/')) continue;
+      const header = view.containerEl.querySelector('.bases-header');
+      if (header?.isConnected) headers.add(header);
+    }
     for (const [header, btn] of this.buttons) {
-      if (!header.isConnected || !header.parentElement?.querySelector('.ol-pilot,.bases-cards-container')) {
+      if (!headers.has(header)) {
         btn.remove();
         this.buttons.delete(header);
       }
     }
-    for (const leaf of this.app.workspace.getLeavesOfType('bases')) {
-      const view = leaf.view;
-      if (!view.file?.path?.startsWith(FOLDER)) continue;
-      const header = view.containerEl.querySelector('.bases-header');
-      if (!header || this.buttons.get(header)?.isConnected) continue;
+    for (const header of headers) {
+      if (this.buttons.get(header)?.isConnected) continue;
       const b = header.createEl('button', {
         cls: 'ol-sync-now',
         attr: { 'aria-label': '手动增量同步 OpenList 视频' },
@@ -255,6 +259,7 @@ class VideoSync {
     observer.observe(this.app.workspace.containerEl, { childList: true, subtree: true });
     p.registerEvent(this.app.workspace.on('layout-change', mount));
     p.registerEvent(this.app.workspace.on('active-leaf-change', mount));
+    p.registerEvent(this.app.workspace.on('file-open', mount));
     this.app.workspace.onLayoutReady(mount);
     p.register(() => {
       observer.disconnect();
@@ -454,10 +459,18 @@ class SyncSettings extends PluginSettingTab {
     const el = this.containerEl;
     el.empty();
     new Setting(el).setName('打开视频笔记时自动播放')
-      .setDesc('未看完的视频从上次进度继续。只在当前笔记中自动播放。')
+      .setDesc('未看完的视频从上次进度继续。')
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.autoplay !== false).onChange(async (value) => {
           this.plugin.settings.autoplay = value;
+          await this.plugin.saveData(this.plugin.settings);
+        })
+      );
+    new Setting(el).setName('自动播放下一个视频')
+      .setDesc('在当前标签页连播同一文件夹的视频，按入库时间从新到旧，播到最后一篇停止。可独立开启。')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.autoplayNext === true).onChange(async (value) => {
+          this.plugin.settings.autoplayNext = value;
           await this.plugin.saveData(this.plugin.settings);
         })
       );
