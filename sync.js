@@ -1,4 +1,4 @@
-const { Modal, PluginSettingTab, Setting, parseYaml, stringifyYaml } = require('obsidian');
+const { Modal, PluginSettingTab, Setting, SecretComponent, parseYaml, stringifyYaml } = require('obsidian');
 let defaultRoot = '/media';
 function mountRoot(text) {
   const path = text.trim().replace(/\/+$/, '');
@@ -329,7 +329,7 @@ class VideoSync {
       // A cancelled sync can still have committed earlier batches.
       if (this.plugin.sharing?.enabled) {
         try {
-          await this.plugin.sharing.publish();
+          await this.plugin.sharing.update();
         } catch {
           new Notice('未能更新共享授权，请检查 iCloud 目录写入权限。');
         }
@@ -455,11 +455,14 @@ class VideoSync {
   }
 }
 class SyncSettings extends PluginSettingTab {
+  hide() {
+    this.plugin.art.caching?.abort();
+  }
   display() {
     const el = this.containerEl;
     el.empty();
     new Setting(el).setName('打开视频笔记时自动播放')
-      .setDesc('未看完的视频从上次进度继续。')
+      .setDesc('未看完的视频从上次进度继续。关闭后，点击播放或继续时才会访问 NAS。')
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.autoplay !== false).onChange(async (value) => {
           this.plugin.settings.autoplay = value;
@@ -467,13 +470,14 @@ class SyncSettings extends PluginSettingTab {
         })
       );
     new Setting(el).setName('自动播放下一个视频')
-      .setDesc('在当前标签页连播同一文件夹的视频，按入库时间从新到旧，播到最后一篇停止。可独立开启。')
+      .setDesc('从视频列表打开时按列表顺序连播，直接打开笔记时按同一文件夹的入库时间从新到旧连播。播到最后一篇停止。')
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.autoplayNext === true).onChange(async (value) => {
           this.plugin.settings.autoplayNext = value;
           await this.plugin.saveData(this.plugin.settings);
         })
       );
+    addCoverSettings(this, el);
     el.createEl('h3', { text: 'OpenList 视频映射' });
     addConnectionSettings(this, el);
     el.createEl('p', {
@@ -550,7 +554,7 @@ class SyncDialog extends Modal {
         const nfos = jobs.filter(({ it }) => it.nfo).length;
         el.createDiv({
           cls: 'ol-sync-scope',
-          text: `封面预览　匹配原图 ${posters}　按需取帧 ${jobs.length - posters}　匹配 NFO ${nfos}`,
+          text: `匹配海报 ${posters}　匹配 NFO ${nfos}`,
         });
       }
       const area = el.createDiv({ cls: 'ol-sync-lists' });
@@ -656,7 +660,7 @@ class SyncDialog extends Modal {
       });
       if (r.changed) {
         el.createEl('p', {
-          text: `封面来源　原图 ${r.posters}　按需取帧 ${r.changed - r.posters}`,
+          text: `匹配海报 ${r.posters} 张。需要离线浏览时，请在插件设置中点「补齐本机封面」。`,
         });
       }
       if (r.nfoRead || r.nfoFailed) {

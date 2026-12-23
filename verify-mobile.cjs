@@ -14,7 +14,12 @@ const adapter = {
   remove: async p => files.delete(p),
 };
 const noop = () => {};
-class Observer { observe() {} disconnect() {} unobserve() {} }
+const click = { preventDefault: noop, stopPropagation: noop };
+const tick = () => new Promise(resolve => setImmediate(resolve));
+class Observer {
+  constructor(callback) { this.callback = callback; }
+  observe() {} disconnect() {} unobserve() {}
+}
 class Component {
   register() {}
   registerDomEvent(el, event, handler) { el['on' + event] = handler; }
@@ -40,8 +45,15 @@ const app = {
   workspace: { on: noop, onLayoutReady: noop },
   metadataCache: { on: noop, getFileCache: () => ({ frontmatter: meta }) },
 };
-const storage = { isEncryptionAvailable: () => true, getSecret: key => secrets.get(key) };
-const account = { origin, token: 'test-token', nfoDirectory: '/private/local' };
+const storage = {
+  isEncryptionAvailable: () => true,
+  getSecret: key => secrets.get(key) ?? null,
+  listSecrets: () => [...secrets.keys()],
+  setSecret(key, value) { secrets.set(key, value); this.changed?.(); },
+  deleteSecret(key) { secrets.delete(key); this.changed?.(); },
+  on(event, callback) { assert.equal(event, 'changed'); this.changed = callback; },
+};
+const account = { origin, token: 'test-token', nfoRoot: mount, nfoDirectory: '/private/local' };
 const signs = { [id]: 'sample-signature', ['poster-' + id]: {path: '/media/演示/视频.jpg', sign: 'poster'} };
 secrets.set('openlist-api-session', JSON.stringify(account));
 secrets.set('openlist-links-' + require('node:crypto').createHash('sha256').update(origin).digest('hex').slice(0,16), JSON.stringify(signs));
@@ -54,7 +66,7 @@ const fetch = async (url, opts) => {
     { total: 1, content: [{ name: '视频.mp4', is_dir: false, sign: 'renewed' }] };
   return { ok: true, json: async () => ({ code: 200, data }) };
 };
-async function start(desktop) {
+async function start(desktop, workspace = {}) {
   const module = {};
   const obsidian = {
     Platform: { isDesktopApp: desktop }, Plugin, MarkdownRenderChild: Component, Modal: Component,
@@ -65,12 +77,14 @@ async function start(desktop) {
     assert(desktop, 'Node module requested on mobile: ' + name);
     return require(name);
   };
+  const doc = { querySelectorAll: () => [] };
   const renderBylines = new Function('module','require','document','ResizeObserver','MutationObserver','IntersectionObserver','fetch',
-    fs.readFileSync('dist/main.js','utf8') + '\nreturn renderCardBylines;')(module, load, {}, Observer, Observer, Observer, fetch);
+    fs.readFileSync('dist/main.js','utf8') + '\nreturn renderCardBylines;')(module, load, doc, Observer, Observer, Observer, fetch);
   verifyCardBylines(renderBylines);
   const p = new module.exports();
+  p.doc = doc;
   p.manifest = manifest;
-  p.app = { ...app, workspace: { ...app.workspace, containerEl: {} }, secretStorage: desktop ? storage : undefined };
+  p.app = { ...app, workspace: { ...app.workspace, containerEl: {}, ...workspace }, secretStorage: desktop ? storage : undefined };
   p.loadData = async () => ({ ...config });
   await p.onload();
   return p;
@@ -103,19 +117,115 @@ function verifyCardBylines(render) {
   assert.equal(field.textContent, '自定义副标题');
 }
 class Element {
-  constructor(tagName, options) { this.tagName = tagName; this.options = options; this.dataset = {}; this.children = []; }
+  constructor(tagName, options) {
+    this.tagName = tagName;
+    this.options = options;
+    this.dataset = {};
+    this.children = [];
+    this.style = { setProperty: (k, v) => this.style[k] = v, removeProperty: k => delete this.style[k] };
+  }
   createEl(tag, opts) {
     const el = new Element(tag, opts);
     this.children.push(el);
     if (tag === 'video') {
       el.paused = true;
+      el.play = () => { el.paused = false; el.onplay(); };
       this.video = el;
     }
     return el;
   }
   createDiv(opts) { return this.createEl('div', opts); }
   createSpan(opts) { return this.createEl('span', opts); }
+  hasAttribute(key) { return this[key] != null; }
+  removeAttribute(key) { delete this[key]; }
+  get shell() { return this.children.find(c => c.options.cls === 'ol-player-shell'); }
+  get startButton() { return this.shell.children.find(c => c.options.cls === 'ol-start'); }
   setAttribute() {} setText(t) { this.text = t; } before() {} remove() {}
+}
+async function verifyOfflineGallery(plugin) {
+  const { art } = plugin;
+  const cards = ['bases-cards-cover', 'card-cover-wrapper', 'nn-file-thumbnail'].map(name => {
+    const el = new Element('DIV');
+    el.isConnected = true;
+    el.classList = { contains: cls => cls === name };
+    el.closest = () => ({
+      dataset: { path: sourcePath },
+      querySelector: () => ({ dataset: { href: sourcePath } }),
+    });
+    return el;
+  });
+  plugin.doc.querySelectorAll = () => cards;
+  const visible = flag => art.observer.callback(cards.map(target =>
+    ({ target, isIntersecting: flag, intersectionRatio: Number(flag) })));
+  const data = new Map();
+  data.put = (value, key) => data.set(key, value);
+  art.cache.run = async (_, run) => run(data);
+  let downloads = 0;
+  art.fetchCover = async () => { downloads++; return new Blob(['jpeg']); };
+  plugin.app.vault = { ...app.vault, getMarkdownFiles: () => [note] };
+  plugin.decorate();
+  visible(true);
+  await tick();
+  assert(cards.every(el => !el.dataset.olArt));
+  visible(false);
+  visible(true);
+  await tick();
+  assert.equal(downloads, 0);
+  assert.equal(requests, 0);
+  await art.cacheMissing(noop);
+  await art.cacheMissing(noop);
+  assert.equal(downloads, 1);
+  visible(true);
+  await tick();
+  const urls = cards.map(el => el.style['--ol-loaded-image']);
+  assert.equal(new Set(urls).size, 1);
+  assert.match(urls[0], /blob:/);
+  assert(!JSON.stringify([...data]).includes(signs[id]));
+  meta.openlist_stamp = 'changed';
+  plugin.decorate();
+  visible(true);
+  await tick();
+  assert(cards.every(el => !el.dataset.olArt));
+  assert.equal(downloads, 1);
+  assert.equal(requests, 0);
+  delete meta.openlist_stamp;
+  await art.cache.clear();
+  assert.equal(data.size, 0);
+  art.destroy();
+}
+async function verifyMissingSign() {
+  const plugin = await start(false);
+  delete plugin.mobileMedia.shared.signs[id];
+  const el = new Element();
+  meta.progress = 8;
+  plugin.render(id, el, { sourcePath, addChild: noop });
+  delete meta.progress;
+  const video = Object.assign(el.shell.video, {
+    isConnected: true, clientWidth: 320, clientHeight: 180, closest: () => ({}),
+  });
+  const playback = plugin.playback;
+  playback.workspace.activeLeaf = {
+    view: { file: note, getViewType: () => 'markdown', containerEl: { contains: () => true } },
+  };
+  plugin.settings.autoplay = true;
+  playback.schedule();
+  await playback.start(); // Hover or embed, even when autoplay is on.
+  assert(!video.src);
+  assert.equal(requests, 0);
+  video.closest = () => null;
+  plugin.settings.autoplay = false;
+  playback.schedule();
+  await playback.start();
+  await tick();
+  assert(!video.src);
+  assert.equal(requests, 0);
+  const resume = el.children.find(c => c.options.cls === 'ol-actions').children.find(c =>
+    c.options.cls.includes('ol-resume'));
+  await resume.onclick(click);
+  assert.equal(requests, 2);
+  assert.equal(new URL(video.src).searchParams.get('sign'), 'renewed');
+  assert.equal(video.currentTime, 8);
+  assert(!video.paused);
 }
 async function verifyAutoplayNext(plugin) {
   const parent = { children: [] };
@@ -146,12 +256,15 @@ async function verifyAutoplayNext(plugin) {
   playback.workspace = { activeLeaf: leaf };
   plugin.app.metadataCache = { getFileCache: file => ({ frontmatter: file.meta }) };
   plugin.app.fileManager = { processFrontMatter: async (file, change) => change(file.meta) };
-  let video;
+  let video, playButton;
   const render = () => {
     const file = view.file, child = new Component(), el = new Element();
     const connect = plugin.makeDetails(child, el, file, file.meta, file.meta.openlist_id);
-    plugin.mountVideo(child, el, file, file.meta, connect, file.meta.source);
-    video = Object.assign(el.video, {
+    if (plugin.mobileMedia) plugin.mobileMedia.shared.signs[file.meta.openlist_id] = 'mock';
+    else plugin.art.credentials()[file.meta.openlist_id] = 'mock';
+    plugin.mountVideo(child, el, file, file.meta, connect);
+    playButton = el.startButton;
+    video = Object.assign(el.shell.video, {
       paused: true, isConnected: true, clientWidth: 320, clientHeight: 180, closest: () => null,
       pause() { this.paused = true; this.onpause(); },
       play() {
@@ -166,7 +279,9 @@ async function verifyAutoplayNext(plugin) {
   render();
   await playback.start();
   assert.equal(played.length, 0);
-  video.play();
+  assert(!video.src);
+  await playButton.onclick(click);
+  assert(video.src);
   await video.finish();
   assert.deepEqual(opened, []); // Off by default, even for existing settings.
   plugin.settings.autoplayNext = true;
@@ -206,6 +321,148 @@ async function verifyAutoplayNext(plugin) {
   assert.deepEqual(played.slice(-2), [next.name, last.name]);
   await video.finish();
   assert.deepEqual(opened, [next.name, last.name]);
+}
+async function verifyGallerySearch(desktop) {
+  const events = {};
+  const plugin = await start(desktop, { on(name, callback) { events[name] = callback; } });
+  const workspace = plugin.app.workspace;
+  plugin.doc.querySelector = () => null;
+  plugin.doc.body = {};
+  const home = '00.视频收藏/00.视频收藏.base';
+  const link = { textContent: '‹ 视频收藏', dataset: { href: home }, closest: noop };
+  const follow = options => plugin.doc.onclick({
+    ...click, button: 0, target: { closest: () => link }, ...options,
+  });
+  function tab(path) {
+    let changed;
+    const leaf = {
+      on(name, fn) {
+        assert.equal(name, 'history-change');
+        changed = fn;
+        return fn;
+      },
+      offref(fn) { assert.equal(fn, changed); changed = null; },
+      history: { backHistory: [], back() { show(this.backHistory.pop().eState.views); } },
+    };
+    function show(views = {}) {
+      const controller = {
+        viewEstates: {}, query: null,
+        getSearchQuery() { return this.query; },
+        updateSearchQuery(q) { this.query = q; },
+        searchMenu: {
+          register(fn) { this.unload = fn; },
+          open() { this.value = controller.query; },
+        },
+      };
+      workspace.activeLeaf = leaf;
+      leaf.view = { getViewType: () => 'bases', file: { path }, controller };
+      events['file-open']();
+      events['active-leaf-change']();
+      // The host applies ephemeral state after file-open, before history-change.
+      controller.viewEstates = views;
+      changed?.();
+      return controller;
+    }
+    function openNote(query) {
+      const c = leaf.view.controller;
+      c.query = query;
+      c.searchMenu.unload?.();
+      c.query = null;
+      leaf.view = { getViewType: () => 'markdown', getMode: () => 'preview', file: note, containerEl: { contains: () => true } };
+      leaf.history.backHistory.push({ state: { state: { file: path } }, eState: { views: c.viewEstates } });
+    }
+    return { leaf, show, openNote };
+  }
+  const a = tab(home), b = tab(home);
+  a.show();
+  a.openNote('夏天');
+  b.show();
+  b.openNote('  北京 旅行 ');
+  follow({ metaKey: true });
+  assert.equal(b.leaf.view.file, note);
+  follow();
+  assert.equal(b.leaf.view.controller.searchMenu.value, '  北京 旅行 ');
+  a.leaf.history.back();
+  assert.equal(a.leaf.view.controller.searchMenu.value, '夏天');
+  a.openNote('');
+  follow();
+  assert.equal(a.leaf.view.file, note);
+  a.leaf.history.back();
+  assert.equal(a.leaf.view.controller.query, null);
+  a.openNote('秋天');
+  assert.equal(a.show().query, null, 'Freshly opening a Base must not reuse a previous search');
+  const platform = tab('00.视频收藏/抖音/抖音.base');
+  platform.show();
+  platform.openNote('秋天');
+  follow();
+  assert.equal(platform.leaf.view.controller.query, '秋天');
+  const other = tab('其他/其他.base');
+  other.show();
+  other.openNote('其他');
+  follow();
+  assert.equal(other.leaf.view.file, note);
+
+  const first = { path: '00.视频收藏/其他/开头.md' };
+  const last = { path: '00.视频收藏/其他/结尾.md' };
+  const files = [first, note, last];
+  plugin.app.vault = { ...app.vault, getFileByPath: path => files.find(file => file.path === path) };
+  const group = (...list) => ({ entries: list.map(file => ({ file })) });
+  const list = tab('01.视频视图/我的收藏.base');
+  const base = list.show();
+  base.view = {
+    data: { groupedData: [group(first, note), group(first), group({ path: '00.视频收藏/删除.md' }, last)] },
+    isGroupCollapsed: g => g.entries.length === 1,
+    virtualItems: [{ cardData: { path: first.path } }],
+  };
+  list.openNote('示例');
+  const { leaf } = list;
+  let saves = 0;
+  const video = {
+    paused: false, isConnected: true, clientWidth: 300, clientHeight: 200, closest: () => null,
+    pause() { this.paused = true; },
+  };
+  plugin.playback.players.set(video, { file: note, child: {
+    async saveBeforeUnload() { await tick(); saves++; return true; },
+  } });
+  const opened = [];
+  leaf.setViewState = async ({ type, state, popstate }) => {
+    assert.equal(type, 'markdown');
+    assert.equal(state.mode, 'preview');
+    assert.equal(popstate, true);
+    assert.equal(saves, 1, 'Wait for progress to be saved before leaving the note');
+    assert(video.paused);
+    leaf.view.file = plugin.app.vault.getFileByPath(state.file);
+    opened.push(leaf.view.file);
+  };
+  const key = (key, options = {}) => plugin.doc.onkeydown({
+    ...click, key, target: plugin.doc.body, ...options,
+  });
+  for (const options of [{ isComposing: true }, { metaKey: true }, { shiftKey: true }, { repeat: true },
+    { target: { isContentEditable: true } }, { target: { closest: () => ({}) } }]) await key('ArrowDown', options);
+  assert.equal(saves, 0);
+  await Promise.all([key('ArrowDown'), key('ArrowDown')]);
+  await key('ArrowDown');
+  await key('ArrowUp');
+  await key('ArrowUp');
+  await key('ArrowUp');
+  assert.deepEqual(opened, [last, note, first]);
+  assert.equal(leaf.history.backHistory.length, 1);
+  plugin.settings.autoplayNext = true;
+  const live = plugin.playback.players.get(video);
+  Object.assign(live, { file: first, meta });
+  await plugin.playback.playNext(video, Promise.resolve(true));
+  assert.equal(leaf.view.file, note);
+  clearTimeout(plugin.playback.timer);
+  follow();
+  assert.equal(leaf.view.controller.searchMenu.value, '示例');
+  const unsorted = list.show();
+  unsorted.view = { data: { groupedData: [group(note, last, first)] },
+    sortState: { isShuffled: true, order: [first, note, last] } };
+  list.openNote('');
+  await key('ArrowUp');
+  assert.equal(leaf.view.file, first);
+  follow();
+  assert.equal(leaf.view.controller.query, null);
 }
 function verifyGalleryButtons(plugin) {
   const header = new Element('header');
@@ -351,6 +608,9 @@ async function verifyAuthorNavigation(plugin) {
 (async () => {
   const pc = await start(true);
   assert.equal(files.size, 0);
+  const binding = JSON.parse(secrets.get('openlist-api-session'));
+  assert.deepEqual(binding, { origin, tokenId: 'openlist-token', nfoRoot: mount, nfoDirectory: account.nfoDirectory });
+  assert.equal(secrets.get(binding.tokenId), account.token);
   await pc.sharing.publish();
   const path = manifest.dir + '/openlist-credentials.json';
   const raw = files.get(path);
@@ -358,18 +618,36 @@ async function verifyAuthorNavigation(plugin) {
   assert.deepEqual(JSON.parse(raw).signs, signs);
   const phone = await start(false);
   assert.equal(phone.mobileMedia.shared.token, account.token);
+  storage.setSecret(binding.tokenId, 'rotated');
+  await pc.sharing.pending;
+  await phone.doc.onvisibilitychange();
+  assert.equal(phone.mobileMedia.shared.token, 'rotated');
+  assert.deepEqual(phone.mobileMedia.shared.signs, signs);
+  storage.setSecret(binding.tokenId, account.token);
+  await pc.sharing.pending;
+  await phone.doc.onvisibilitychange();
+  assert.equal(phone.mobileMedia.shared.token, account.token);
   assert.equal((await phone.mobileMedia.resolve('/media/演示/视频.mp4', id)).poster.sign, 'poster');
   await assert.rejects(phone.sharing.publish());
   const el = new Element();
   phone.render(id, el, { sourcePath, addChild: noop });
-  await new Promise(resolve => setImmediate(resolve));
-  const url = new URL(el.video.src);
+  await tick();
+  assert(!el.shell.video.src);
+  await el.startButton.onclick(click);
+  const url = new URL(el.shell.video.src);
   assert.equal(url.searchParams.get('sign'), signs[id]);
   assert.equal(decodeURIComponent(url.pathname), '/d/media/演示/视频.mp4');
   assert(!url.href.includes(account.token));
   verifyGalleryButtons(pc);
+  await verifyGallerySearch(true);
+  await verifyGallerySearch(false);
+  console.log('Passed: gallery search history, note return link, tab isolation, fresh opens and cleared queries.');
+  console.log('Passed: filtered arrow navigation, progress, editing guards, list autoplay, shuffle and one-step return.');
   verifyPlatformRows(pc);
   verifyPlatformRows(phone);
+  await verifyOfflineGallery(await start(true));
+  await verifyOfflineGallery(await start(false));
+  console.log('Passed: gallery, Dynamic Views and sidebar use local covers only, including misses and stale entries.');
   console.log('Passed: platform row navigation, native controls, modifiers and folders without gallery links.');
   await verifyAuthorNavigation(pc);
   await verifyAuthorNavigation(phone);
@@ -381,12 +659,15 @@ async function verifyAuthorNavigation(plugin) {
   const bad = new Element();
   meta.source = 'https://other.example.com/media/test.mp4';
   phone.render(id, bad, { sourcePath, addChild: noop });
-  await new Promise(resolve => setImmediate(resolve));
-  assert(!bad.video);
+  await bad.startButton.onclick(click);
+  assert(!bad.shell.video.src);
+  assert.equal(bad.startButton.text, '重试');
   meta.source = source;
+  await verifyMissingSign();
+  console.log('Passed: no lookup in previews or manual mode until resume, then only the requested video.');
   const fresh = await phone.mobileMedia.resolve('/media/演示/视频.mp4', id, true);
   assert.equal(fresh.sign, 'renewed');
-  assert.equal(requests, 2);
+  assert.equal(requests, 4);
   files.set(path, raw.replace(origin, 'https://other.example.com'));
   await phone.mobileMedia.refresh();
   assert.equal(phone.mobileMedia.shared, null);

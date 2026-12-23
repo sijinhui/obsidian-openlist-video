@@ -144,6 +144,22 @@
 .ol-pilot .card-cover img {object-fit:cover}
 @media(hover:hover) and (prefers-reduced-motion:no-preference){.ol-pilot .card:hover .card-cover-wrapper::before{transform:scale(1.035)}}
 .ol-pilot-player {width:100%;max-height:70vh;display:block;object-fit:contain;background:#10131a;border-radius:13px;margin:10px auto 14px}
+.ol-player-shell {position:relative}
+.ol-player-shell .ol-pilot-player:not([src]) {aspect-ratio:16/9;object-fit:contain}
+.ol-player-shell button.ol-start {
+  position:absolute;
+  inset:0;
+  margin:auto;
+  width:fit-content;
+  height:fit-content;
+  border-radius:24px;
+  padding:10px 20px;
+  color:white;
+  background:#10131acc;
+  border:1px solid #ffffff75;
+  cursor:pointer;
+}
+.ol-player-shell button.ol-start:hover {background:#10131a}
 .ol-pilot-error {color:var(--text-error);font-size:.9em}
 /* Only the 12 pilot videos opt into this compact property panel. */
 .ol-video-detail:not(.ol-show-fields) .metadata-container {display:none!important}
@@ -268,6 +284,16 @@
   background-repeat: no-repeat;
 }
 .bases-cards-cover[data-ol-duration] {position:relative}
+.bases-cards-cover[data-ol-duration]:not([data-ol-art])::before,
+.ol-pilot .card-cover-wrapper[data-ol-duration]:not([data-ol-art])::before {
+  content:'';
+  position:absolute;
+  inset: auto 0 0;
+  width:var(--ol-progress,0%);
+  height:3px;
+  background:#ff6699;
+  pointer-events:none;
+}
 .bases-cards-cover[data-ol-duration]:not([data-ol-duration=""])::after {
   content: attr(data-ol-duration);
   position:absolute;
@@ -282,7 +308,7 @@
   pointer-events:none;
 }
 .ol-media-status {color:var(--text-muted);font-size:.9em}
-.ol-media-status button {margin-inline-start:8px}
+.ol-media-status:empty {display:none}
 .is-mobile .ol-video-detail button:is(.ol-action,.ol-author) {min-height:40px}
 
 /* Notebook Navigator · property labels and sidebar thumbnails */

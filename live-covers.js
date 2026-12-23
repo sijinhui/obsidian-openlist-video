@@ -1,5 +1,3 @@
-// Private artwork never enters the vault, persistent browser storage, or plugin files.
-// Use the same in-memory object URL for all visible representations of one item.
 function mediaURL(path, sign, thumb = false) {
   if (
     typeof sign !== 'string' || !sign || !path.startsWith(defaultRoot + '/') ||
@@ -10,6 +8,16 @@ function mediaURL(path, sign, thumb = false) {
   u.searchParams.set('sign', sign);
   u.searchParams.set('client', 'obsidian-cards');
   return u.href;
+}
+async function thumbnail(image, width, height) {
+  const canvas = document.createElement('canvas');
+  const ratio = Math.min(1, 480 / width, 640 / height);
+  canvas.width = Math.max(1, Math.round(width * ratio));
+  canvas.height = Math.max(1, Math.round(height * ratio));
+  canvas.getContext('2d', { alpha: false }).drawImage(image, 0, 0, canvas.width, canvas.height);
+  const out = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .82));
+  if (!out) throw Error('decode');
+  return out;
 }
 async function nativeFrame(url, signal) {
   const v = document.createElement('video');
@@ -30,14 +38,7 @@ async function nativeFrame(url, signal) {
       v.src = url;
     });
     if (signal.aborted) throw Error('cancelled');
-    const canvas = document.createElement('canvas');
-    const ratio = Math.min(1, 800 / v.videoWidth, 1080 / v.videoHeight);
-    canvas.width = Math.max(1, Math.round(v.videoWidth * ratio));
-    canvas.height = Math.max(1, Math.round(v.videoHeight * ratio));
-    canvas.getContext('2d', { alpha: false }).drawImage(v, 0, 0, canvas.width, canvas.height);
-    const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .89));
-    if (!out) throw Error('decode');
-    return out;
+    return thumbnail(v, v.videoWidth, v.videoHeight);
   } finally {
     v.onloadedmetadata = v.onerror = v.onseeked = null;
     v.removeAttribute('src');
@@ -61,16 +62,18 @@ async function remoteImage(url, signal) {
   }
   const blob = await response.blob();
   const bitmap = await createImageBitmap(blob);
-  bitmap.close();
-  return blob;
+  try {
+    return await thumbnail(bitmap, bitmap.width, bitmap.height);
+  } finally {
+    bitmap.close();
+  }
 }
 class LiveArtwork {
   constructor(plugin) {
     this.plugin = plugin;
     this.nodes = new Map();
     this.entries = new Map();
-    this.pending = [];
-    this.running = 0;
+    this.cache = new CoverCache(plugin.app.vault);
     this.observer = new IntersectionObserver((changes) => {
       for (const change of changes) {
         const row = this.nodes.get(change.target);
@@ -96,7 +99,7 @@ class LiveArtwork {
     const el = row.el;
     if (el.tagName === 'VIDEO') el.poster = entry.url;
     else el.style.setProperty('--ol-loaded-image', `url("${entry.url}")`);
-    el.dataset.olArt = entry.kind;
+    el.dataset.olArt = 'local';
   }
   clear(el) {
     if (el.tagName === 'VIDEO') el.removeAttribute('poster');
@@ -105,16 +108,20 @@ class LiveArtwork {
   }
   enter(row) {
     if (row.entry || !row.el.isConnected) return;
-    let entry = this.entries.get(row.id);
+    let entry = this.entries.get(row.key);
     if (!entry) {
-      entry = { id: row.id, m: row.m, users: new Set(), abort: new AbortController() };
-      this.entries.set(row.id, entry);
-      this.pending.push(entry);
+      entry = { users: new Set() };
+      this.entries.set(row.key, entry);
+      // Visibility changes may only read local data, even on a cache miss.
+      this.cache.read(row.m).then(blob => {
+        if (!blob || !entry.users.size) return;
+        entry.url = URL.createObjectURL(blob);
+        for (const user of entry.users) this.paint(user, entry);
+      }).catch(() => {}); // Storage unavailable: keep the original placeholder.
     }
     row.entry = entry;
     entry.users.add(row);
     this.paint(row, entry);
-    this.drain();
   }
   leave(row) {
     const e = row.entry;
@@ -123,17 +130,17 @@ class LiveArtwork {
     row.entry = null;
     e.users.delete(row);
     if (!e.users.size) {
-      e.abort.abort();
       if (e.url) URL.revokeObjectURL(e.url);
-      this.entries.delete(e.id);
+      this.entries.delete(row.key);
     }
   }
   watch(el, m) {
     const id = m?.openlist_id, old = this.nodes.get(el);
-    if (old?.id === id && old?.m.source === m.source && old?.m.openlist_stamp === m.openlist_stamp) return;
+    const key = JSON.stringify([id, m?.source, m?.openlist_stamp]);
+    if (old?.key === key) return;
     if (old) this.drop(el);
     if (!validId(id)) return;
-    this.nodes.set(el, { el, id, m });
+    this.nodes.set(el, { el, key, m });
     this.observer.observe(el);
   }
   drop(el) {
@@ -145,50 +152,69 @@ class LiveArtwork {
     el.style.removeProperty('--ol-progress');
     delete el.dataset.olDuration;
   }
-  drain() {
-    while (this.running < 2 && this.pending.length) {
-      const e = this.pending.shift();
-      if (e.abort.signal.aborted) continue;
-      this.running++;
-      this.load(e).catch(() => {}).finally(() => {
-        this.running--;
-        this.drain();
-      });
+  async cacheMissing(notify) {
+    const { app, sync } = this.plugin;
+    const root = sync.root;
+    const notes = [];
+    for (const file of app.vault.getMarkdownFiles()) {
+      if (!file.path.startsWith(FOLDER)) continue;
+      const m = app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!validId(m?.openlist_id)) continue;
+      try {
+        if (under(videoPath(m), root)) notes.push(m);
+      } catch {
+        // Skip invalid mappings and notes from other servers.
+      }
+    }
+    this.caching = new AbortController();
+    const { signal } = this.caching;
+    let added = 0, failed = 0;
+    try {
+      for (const [i, m] of notes.entries()) {
+        if (signal.aborted) break;
+        notify(`正在检查封面 ${i + 1} / ${notes.length}，已补齐 ${added} 张`);
+        if (await this.cache.read(m) || signal.aborted) continue;
+        const blob = await this.fetchCover(m, signal).catch(() => null);
+        if (signal.aborted) break;
+        if (!blob) {
+          failed++;
+          continue;
+        }
+        await this.cache.write(m, blob);
+        added++;
+      }
+      return `${signal.aborted ? '已停止。' : ''}已补齐 ${added} 张本机封面，${failed} 张获取失败。`;
+    } finally {
+      this.caching = null;
+      if (added && !this.closed) this.refresh();
     }
   }
-  async load(entry) {
-    const { id, m, abort } = entry, path = videoPath(m);
+  async fetchCover(m, signal) {
+    const id = m.openlist_id, path = videoPath(m);
     const mobile = this.plugin.mobileMedia;
     const { sign, poster } = mobile
       ? await mobile.resolve(path, id)
       : { sign: this.credentials()[id], poster: this.credentials()['poster-' + id] };
-    if (!sign || abort.signal.aborted) return;
+    if (!sign || signal.aborted) return;
     const sources = [];
     if (
       poster && poster.path?.replace(/\/[^/]+$/, '') === path.replace(/\/[^/]+$/, '') &&
       /\.(jpe?g|webp|png)$/i.test(poster.path)
-    ) sources.push(['poster', (signal) => remoteImage(mediaURL(poster.path, poster.sign), signal)]);
-    const frame = ['frame', (signal) => nativeFrame(mediaURL(path, sign), signal)];
-    const thumb = ['thumb', (signal) => remoteImage(mediaURL(path, sign, true), signal)];
-    // On phones avoid opening multiple video streams for gallery thumbnails.
-    if (mobile) sources.push(thumb);
-    else sources.push(frame, thumb);
-    for (const [kind, fetcher] of sources) {
-      if (abort.signal.aborted) return;
+    ) sources.push(s => remoteImage(mediaURL(poster.path, poster.sign), s));
+    if (!mobile) sources.push(s => nativeFrame(mediaURL(path, sign), s));
+    sources.push(s => remoteImage(mediaURL(path, sign, true), s));
+    for (const fetcher of sources) {
+      if (signal.aborted) return;
       const attempt = new AbortController(), cancel = () => attempt.abort();
-      abort.signal.addEventListener('abort', cancel, { once: true });
+      signal.addEventListener('abort', cancel, { once: true });
       const timeout = setTimeout(cancel, 12000);
       try {
-        const blob = await fetcher(attempt.signal);
-        if (abort.signal.aborted) return;
-        entry.url = URL.createObjectURL(blob);
-        entry.kind = kind;
-        for (const row of entry.users) this.paint(row, entry);
-        return;
+        return await fetcher(attempt.signal);
       } catch {
+        // Try the next source only during this explicit cache operation.
       } finally {
         clearTimeout(timeout);
-        abort.signal.removeEventListener('abort', cancel);
+        signal.removeEventListener('abort', cancel);
       }
     }
   }
@@ -232,9 +258,11 @@ class LiveArtwork {
     this.reconcile();
   }
   destroy() {
+    this.closed = true;
+    this.caching?.abort();
+    this.cache.close();
     this.observer.disconnect();
     for (const el of this.nodes.keys()) this.drop(el);
     this.keys = null;
-    this.pending = [];
   }
 }

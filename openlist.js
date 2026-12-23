@@ -1,13 +1,64 @@
 // Only the API client gets the account token. Media requests use single-file signatures.
 const AUTH_KEY = 'openlist-api-session';
 let secretStore, temporarySession;
+// Keep the trusted origin and local NFO mapping on this device. Synced data.json
+// must never be able to select a keychain entry or redirect it to another server.
+function localBinding(store = secretStore) {
+  if (!store?.isEncryptionAvailable?.()) return null;
+  try {
+    const data = JSON.parse(store.getSecret(AUTH_KEY) || 'null');
+    return typeof data?.origin === 'string' && data.origin ? data : null;
+  } catch {
+    return null;
+  }
+}
+function selectedToken(id, store = secretStore) {
+  if (typeof id !== 'string' || !id || id === AUTH_KEY || id.startsWith('openlist-links-')) return null;
+  const token = store.getSecret(id)?.trim();
+  return token && !/\s|^\{|^\[/.test(token) ? token : null;
+}
 function storedSession(origin, store = secretStore) {
   if (temporarySession?.origin === origin) return temporarySession;
-  if (!store?.isEncryptionAvailable?.()) return null;
-  const raw = store?.getSecret(AUTH_KEY);
-  if (!raw) return null;
-  const data = JSON.parse(raw);
-  return data.origin === origin && typeof data.token === 'string' && data.token ? data : null;
+  const data = localBinding(store);
+  if (!data || data.origin !== origin) return null;
+  const token = data.tokenId ? selectedToken(data.tokenId, store) : data.token;
+  return typeof token === 'string' && token ? { ...data, token } : null;
+}
+function removeLocalSecret(store, id) {
+  if (store.deleteSecret) store.deleteSecret(id);
+  else store.setSecret(id, '');
+}
+function saveBinding(binding, store = secretStore) {
+  const previous = store.getSecret(AUTH_KEY);
+  const raw = binding ? JSON.stringify(binding) : '';
+  try {
+    if (binding) store.setSecret(AUTH_KEY, raw);
+    else removeLocalSecret(store, AUTH_KEY);
+    if ((store.getSecret(AUTH_KEY) || '') !== raw) throw Error();
+  } catch {
+    if (previous) store.setSecret(AUTH_KEY, previous);
+    else removeLocalSecret(store, AUTH_KEY);
+    throw Error('钥匙串保存失败，请检查本机安全存储。');
+  }
+}
+function migrateSession(store = secretStore) {
+  const old = localBinding(store);
+  if (!old || old.tokenId || typeof old.token !== 'string' || !old.token) return;
+  // An existing key may belong to another plugin. Never overwrite or adopt it.
+  const taken = new Set(store.listSecrets());
+  let tokenId = 'openlist-token';
+  for (let i = 2; taken.has(tokenId); i++) tokenId = 'openlist-token-' + i;
+  try {
+    store.setSecret(tokenId, old.token);
+    if (selectedToken(tokenId, store) !== old.token) throw Error('令牌迁移校验失败。');
+    const { origin, nfoRoot, nfoDirectory } = old;
+    saveBinding({ origin, tokenId, nfoRoot, nfoDirectory }, store);
+  } catch (error) {
+    if (localBinding(store)?.token === old.token && store.getSecret(tokenId) === old.token) {
+      removeLocalSecret(store, tokenId);
+    }
+    throw error;
+  }
 }
 
 // Only the desktop writes the optional vault copy. Never include local NFO paths.
@@ -15,6 +66,27 @@ class VaultCredentials {
   constructor(plugin) {
     this.adapter = plugin.app.vault.adapter;
     this.path = plugin.manifest.dir + '/openlist-credentials.json';
+    this.pending = Promise.resolve();
+  }
+  watch(plugin) {
+    if (!secretStore?.on || !secretStore.isEncryptionAvailable?.()) return;
+    // Keychain edits also fire for signature batches and unrelated plugins.
+    const fingerprint = () => {
+      const binding = localBinding();
+      if (!binding?.tokenId) return null;
+      const token = selectedToken(binding.tokenId);
+      return { id: binding.tokenId, hash: token && idFor(token), origin: binding.origin };
+    };
+    let last = fingerprint();
+    plugin.registerEvent(secretStore.on('changed', () => {
+      const before = last;
+      last = fingerprint();
+      if (!last || last.origin !== SERVER || last.id !== before?.id ||
+          last.hash === before.hash) return;
+      // Check enabled inside the queue. The initial write may still be in flight.
+      const change = last.hash ? this.update() : this.disable();
+      change.catch(() => new Notice('钥匙串已更改，但共享授权更新失败。请检查 iCloud 共享文件。'));
+    }));
   }
   async read() {
     this.enabled = await this.adapter.exists(this.path);
@@ -26,24 +98,41 @@ class VaultCredentials {
     }
     return data;
   }
-  async publish() {
-    if (!Platform.isDesktopApp) throw Error('请在电脑上设置共享授权。');
-    const session = storedSession(SERVER);
-    if (!session) throw Error('请先在电脑上测试连接并保存令牌。');
-    const signs = JSON.parse(secretStore.getSecret(KEY) || '{}');
-    const data = { origin: SERVER, mount: defaultRoot, token: session.token, signs };
-    await this.adapter.write(this.path, JSON.stringify(data));
-    this.enabled = true;
+  // Serialize edits so a pending write cannot undo a later "disable".
+  enqueue(action) {
+    if (!Platform.isDesktopApp) return Promise.reject(Error('请在电脑上设置共享授权。'));
+    const result = this.pending.then(action);
+    this.pending = result.catch(() => {});
+    return result;
   }
-  async disable() {
-    if (!Platform.isDesktopApp) throw Error('请在电脑上关闭共享授权。');
-    if (await this.adapter.exists(this.path)) await this.adapter.remove(this.path);
-    this.enabled = false;
+  update() {
+    return this.publish(false);
+  }
+  publish(enable = true) {
+    return this.enqueue(async () => {
+      if (!enable && (!this.enabled || !await this.adapter.exists(this.path))) {
+        this.enabled = false;
+        return;
+      }
+      const session = storedSession(SERVER);
+      if (!session) throw Error('请先在电脑上测试连接并保存令牌。');
+      const signs = JSON.parse(secretStore.getSecret(KEY) || '{}');
+      const data = { origin: SERVER, mount: defaultRoot, token: session.token, signs };
+      await this.adapter.write(this.path, JSON.stringify(data));
+      this.enabled = true;
+    });
+  }
+  disable() {
+    return this.enqueue(async () => {
+      if (!this.enabled) return;
+      if (await this.adapter.exists(this.path)) await this.adapter.remove(this.path);
+      this.enabled = false;
+    });
   }
 }
 
 // Reuse synced signatures first. For missing or expired signatures, share a
-// short-lived directory listing among visible cards and the player.
+// short-lived directory listing for playback and explicit cover downloads.
 class MobileMedia {
   constructor(plugin) {
     this.plugin = plugin;

@@ -162,8 +162,8 @@ class NotePlayback {
       this.players.clear();
     });
   }
-  track(child, video, file, meta) {
-    this.players.set(video, { file, meta });
+  track(child, video, file, meta, prepare) {
+    this.players.set(video, { file, meta, prepare, child });
     this.resize.observe(video);
     child.register(() => {
       this.resize.unobserve(video);
@@ -183,6 +183,16 @@ class NotePlayback {
       video.isConnected && video.clientWidth > 0 && video.clientHeight > 0 &&
       !video.closest('.markdown-embed,.internal-embed,.popover,.hover-popover');
   }
+  async saveCurrent() {
+    this.finishing = null;
+    for (const [video, { child }] of this.players) {
+      if (!this.isCurrent(video) || video.paused) continue;
+      const saved = child.saveBeforeUnload?.();
+      video.pause();
+      if (await saved === false) return false;
+    }
+    return true;
+  }
   async playNext(video, saved) {
     if (this.plugin.settings.autoplayNext !== true || !this.isCurrent(video)) return;
     const leaf = this.workspace.activeLeaf;
@@ -197,6 +207,8 @@ class NotePlayback {
     const app = this.plugin.app;
     const current = app.metadataCache.getFileCache(file)?.frontmatter;
     if (current?.openlist_id !== meta.openlist_id) return;
+    const gallery = this.plugin.gallery.current(leaf);
+    if (gallery) return this.plugin.gallery.move(leaf, gallery, 1, true);
     const next = nextVideoNote(app, file, current);
     if (!next) return;
     try {
@@ -233,7 +245,8 @@ class NotePlayback {
     if (!video) return;
     this.started = true;
     if (!video.paused || video.ended || video.error) return;
-    const { file, meta } = this.players.get(video);
+    const { file, meta, prepare } = this.players.get(video);
+    if (!await prepare(true) || !this.isCurrent(video)) return;
     const current = this.plugin.app.metadataCache.getFileCache(file)?.frontmatter ?? meta;
     const progress = Number(current.progress);
     try {
@@ -258,10 +271,16 @@ module.exports = class OpenListPilot extends Plugin {
     SERVER = this.settings.server ? serverOrigin(this.settings.server) : '';
     defaultRoot = mountRoot(this.settings.mount || '/media');
     secretStore = this.app.secretStorage;
+    try {
+      migrateSession();
+    } catch {
+      new Notice('钥匙串迁移未完成。请检查本机安全存储，旧版连接仍可读取。');
+    }
     this.sharing = new VaultCredentials(this);
     if (Platform.isDesktopApp) {
       if (SERVER) KEY = linkKey(SERVER);
       this.sharing.enabled = await this.sharing.adapter.exists(this.sharing.path).catch(() => false);
+      this.sharing.watch(this);
     } else {
       this.mobileMedia = new MobileMedia(this);
       await this.mobileMedia.refresh();
@@ -279,6 +298,7 @@ module.exports = class OpenListPilot extends Plugin {
     this.sync = new VideoSync(this);
     this.sync.init();
     notebookNavigator.register(this);
+    this.gallery = registerGalleryNavigation(this);
     this.art = new LiveArtwork(this);
     this.register(() => this.art.destroy());
     this.registerMarkdownCodeBlockProcessor('openlist-video', (code, el, ctx) => {
@@ -291,43 +311,71 @@ module.exports = class OpenListPilot extends Plugin {
       const child = new Player(el);
       ctx.addChild(child);
       const connect = this.makeDetails(child, el, file, meta, id);
-      let closed = false;
-      child.register(() => { closed = true; });
-      const status = el.createDiv({ cls: 'ol-media-status' });
-      const load = async (retry = false) => {
-        status.setText('正在获取播放签名…');
-        let url;
-        try {
-          if (retry) await this.mobileMedia?.refresh();
-          const path = videoPath(meta);
-          const sign = this.mobileMedia
-            ? (await this.mobileMedia.resolve(path, id)).sign
-            : this.art.credentials()[id];
-          if (!sign) throw Error('此设备尚未配置播放签名，请在电脑上执行增量同步。');
-          url = new URL(mediaURL(path, sign));
-          url.searchParams.set('client', 'obsidian');
-        } catch (e) {
-          if (closed) return;
-          status.setText(/^[\u4e00-\u9fff]/.test(e.message) ? e.message : '无法获取播放签名，请检查网络和授权。');
-          status.createEl('button', { text: '重试' }).onclick = () => load(true);
-          return;
-        }
-        if (closed) return;
-        status.remove();
-        this.mountVideo(child, el, file, meta, connect, url.href);
-      };
-      load();
+      this.mountVideo(child, el, file, meta, connect);
     });
     this.observeCards();
   }
-  mountVideo(child, el, file, meta, connect, url) {
-    const video = el.createEl('video', {
+  mountVideo(child, el, file, meta, connect) {
+    const shell = el.createDiv({ cls: 'ol-player-shell' });
+    const video = shell.createEl('video', {
       cls: 'ol-pilot-player',
-      attr: { controls: '', playsinline: '', preload: 'none', 'aria-label': meta.title || '播放视频' },
+      attr: { playsinline: '', preload: 'none', 'aria-label': meta.title || '播放视频' },
     });
     video.setAttribute('referrerpolicy', 'no-referrer');
     this.art.watch(video, meta);
-    child.register(() => this.art.drop(video));
+    let closed = false, retry = false;
+    child.register(() => {
+      closed = true;
+      this.art.drop(video);
+    });
+    const play = shell.createEl('button', { cls: 'ol-start', text: '播放视频' });
+    const status = el.createDiv({ cls: 'ol-media-status' });
+    // Never attach a remote source just because a preview or hidden tab rendered.
+    const prepare = async (automatic = false) => {
+      if (closed || play.disabled || this.playback.closed) return false;
+      if (video.hasAttribute('src')) return true;
+      play.disabled = true;
+      play.setText('正在获取播放签名…');
+      status.setText('');
+      try {
+        if (retry) await this.mobileMedia?.refresh();
+        const path = videoPath(meta), id = meta.openlist_id;
+        const sign = this.mobileMedia
+          ? (await this.mobileMedia.resolve(path, id)).sign
+          : this.art.credentials()[id];
+        if (!sign) throw Error('此设备尚未配置播放签名，请在电脑上执行增量同步。');
+        if (closed || this.playback.closed) return false;
+        if (automatic && !this.playback.isCurrent(video)) {
+          play.setText('播放视频');
+          return false;
+        }
+        const url = new URL(mediaURL(path, sign));
+        url.searchParams.set('client', 'obsidian');
+        video.src = url.href;
+        video.controls = true;
+        play.remove();
+        status.remove();
+        return true;
+      } catch (e) {
+        if (closed) return false;
+        retry = true;
+        status.setText(/^[\u4e00-\u9fff]/.test(e.message) ? e.message : '无法获取播放签名，请检查网络和授权。');
+        play.setText('重试');
+        return false;
+      } finally {
+        play.disabled = false;
+      }
+    };
+    child.registerDomEvent(play, 'click', async ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!await prepare()) return;
+      try {
+        await video.play();
+      } catch {
+        // The native controls remain available if the WebView needs another tap.
+      }
+    });
     child.registerDomEvent(video, 'loadedmetadata', () => el.querySelector('.ol-pilot-error')?.remove());
     let renewed = false;
     child.registerDomEvent(video, 'error', async () => {
@@ -352,9 +400,8 @@ module.exports = class OpenListPilot extends Plugin {
         });
       }
     });
-    connect(video);
-    video.src = url;
-    this.playback.track(child, video, file, meta);
+    connect(video, shell, prepare);
+    this.playback.track(child, video, file, meta, prepare);
   }
   observeCards() {
     const root = this.app.workspace.containerEl;
@@ -496,8 +543,8 @@ module.exports = class OpenListPilot extends Plugin {
       if (yes) view.querySelector('.metadata-container')?.scrollIntoView({ block: 'nearest' });
     });
     child.register(() => el.closest('.ol-video-detail')?.classList.remove('ol-show-fields'));
-    return (video) => {
-      controls.before(video);
+    return (video, shell, prepare) => {
+      controls.before(shell);
       const fmt = (seconds) =>
         `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
       const resume = controls.createEl('button', { cls: 'ol-action ol-resume' });
@@ -524,6 +571,7 @@ module.exports = class OpenListPilot extends Plugin {
       child.registerDomEvent(resume, 'click', async (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        if (!await prepare()) return;
         try {
           starting = true;
           video.currentTime = Number(state.progress) || 0;
@@ -553,7 +601,7 @@ module.exports = class OpenListPilot extends Plugin {
       });
       child.saveBeforeUnload = () => {
         if (played && Number.isFinite(video.currentTime)) position = video.currentTime;
-        savePosition(video.ended);
+        return savePosition(video.ended);
       };
     };
   }

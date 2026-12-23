@@ -3,7 +3,7 @@ const path = require('node:path');
 const read = (f) => fs.readFileSync(path.join(__dirname, f), 'utf8');
 const code = [
   'planner.js', 'openlist.js', 'settings.js', 'sync.js',
-  'notebook-navigator.js', 'live-covers.js', 'player.js',
+  'notebook-navigator.js', 'gallery-search.js', 'cover-cache.js', 'live-covers.js', 'player.js',
 ].map(read).join('\n');
 new Function(code);
 // Bundle local SVG masks so the three-file plugin also works offline on mobile.
