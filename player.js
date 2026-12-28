@@ -583,6 +583,8 @@ module.exports = class OpenListPilot extends Plugin {
         }
       });
       child.registerDomEvent(video, 'playing', () => {
+        // Buffering and seeking can fire playing again without a new playback.
+        if (!played) this.art.scheduleCaching();
         played = true;
         resume.hidden = true;
       });

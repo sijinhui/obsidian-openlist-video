@@ -32,7 +32,7 @@ class SuggestModal {
   open() { picker = this; }
 }
 class Plugin extends Component {
-  addSettingTab() {}
+  addSettingTab(tab) { this.settingsTab = tab; tab.plugin = this; }
   addCommand() { assert(!this.mobileMedia); }
   registerMarkdownCodeBlockProcessor(type, render) {
     assert.equal(type, 'openlist-video');
@@ -66,7 +66,7 @@ const fetch = async (url, opts) => {
     { total: 1, content: [{ name: '视频.mp4', is_dir: false, sign: 'renewed' }] };
   return { ok: true, json: async () => ({ code: 200, data }) };
 };
-async function start(desktop, workspace = {}) {
+async function start(desktop, workspace = {}, timers = globalThis) {
   const module = {};
   const obsidian = {
     Platform: { isDesktopApp: desktop }, Plugin, MarkdownRenderChild: Component, Modal: Component,
@@ -79,7 +79,8 @@ async function start(desktop, workspace = {}) {
   };
   const doc = { querySelectorAll: () => [] };
   const renderBylines = new Function('module','require','document','ResizeObserver','MutationObserver','IntersectionObserver','fetch',
-    fs.readFileSync('dist/main.js','utf8') + '\nreturn renderCardBylines;')(module, load, doc, Observer, Observer, Observer, fetch);
+    'setTimeout','clearTimeout', fs.readFileSync('dist/main.js','utf8') + '\nreturn renderCardBylines;')(
+      module, load, doc, Observer, Observer, Observer, fetch, timers.setTimeout, timers.clearTimeout);
   verifyCardBylines(renderBylines);
   const p = new module.exports();
   p.doc = doc;
@@ -159,7 +160,11 @@ async function verifyOfflineGallery(plugin) {
     ({ target, isIntersecting: flag, intersectionRatio: Number(flag) })));
   const data = new Map();
   data.put = (value, key) => data.set(key, value);
-  art.cache.run = async (_, run) => run(data);
+  let reads = 0;
+  art.cache.run = async (mode, run) => {
+    if (mode === 'readonly') reads++;
+    return run(data);
+  };
   let downloads = 0;
   art.fetchCover = async () => { downloads++; return new Blob(['jpeg']); };
   plugin.app.vault = { ...app.vault, getMarkdownFiles: () => [note] };
@@ -172,8 +177,11 @@ async function verifyOfflineGallery(plugin) {
   await tick();
   assert.equal(downloads, 0);
   assert.equal(requests, 0);
-  await art.cacheMissing(noop);
-  await art.cacheMissing(noop);
+  await art.cacheMissing();
+  assert(cards.every(el => el.dataset.olArt === 'local'));
+  const before = reads;
+  await art.cacheMissing();
+  assert.equal(reads, before);
   assert.equal(downloads, 1);
   visible(true);
   await tick();
@@ -191,7 +199,83 @@ async function verifyOfflineGallery(plugin) {
   delete meta.openlist_stamp;
   await art.cache.clear();
   assert.equal(data.size, 0);
+  assert(!await art.cache.has(meta));
   art.destroy();
+}
+async function verifyPlaybackCovers(desktop) {
+  const timers = new Map();
+  const plugin = await start(desktop, {}, {
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const { art, settingsTab } = plugin;
+  const fire = () => {
+    assert.deepEqual([...timers.values()], [5000]);
+    const [fn] = timers.keys();
+    timers.delete(fn);
+    fn();
+  };
+  const files = [note, ...[1, 2, 3].map(n => ({
+    path: '00.视频收藏/' + n + '.md',
+    meta: { openlist_id: String(n).padStart(16, '0'), source: origin + '/media/演示/' + n + '.mp4' },
+  }))];
+  files[3].meta.source = origin + '/media/其他/3.mp4';
+  plugin.settings.root = '/media/演示';
+  plugin.app.vault = { ...app.vault, getMarkdownFiles: () => files };
+  plugin.app.metadataCache = { getFileCache: file => ({ frontmatter: file.meta || meta }) };
+  const cached = new Set([meta]), attempts = [];
+  art.cache.has = async m => cached.has(m);
+  art.cache.write = async m => cached.add(m);
+  let release;
+  art.fetchCover = async m => {
+    attempts.push(m);
+    if (attempts.length === 1) {
+      await new Promise(resolve => { release = resolve; });
+      throw Error('missing poster');
+    }
+    return new Blob(['jpeg']);
+  };
+  const el = new Element();
+  plugin.render(id, el, { sourcePath, addChild: noop });
+  const video = el.shell.video;
+  await el.startButton.onclick(click);
+  assert.equal(timers.size, 0); // play alone can still fail.
+  video.onplaying();
+  art.scheduleCaching(); // Another video starts before the timer fires.
+  assert.equal(attempts.length, 0);
+  fire();
+  await tick();
+  assert.deepEqual(attempts, [files[1].meta]);
+  settingsTab.hide();
+  assert(!art.caching.controller.signal.aborted);
+  art.scheduleCaching();
+  assert.equal(timers.size, 0);
+  release();
+  await tick();
+  assert.deepEqual(attempts, [files[1].meta, files[2].meta]);
+  assert(cached.has(files[2].meta));
+  assert(!art.caching);
+  video.onplaying(); // Buffering ends during the same playback.
+  assert.equal(timers.size, 0);
+  art.scheduleCaching();
+  fire();
+  await tick();
+  assert.deepEqual(attempts.slice(2), [files[1].meta]); // Retry only the failure.
+
+  art.scheduleCaching();
+  const manual = art.cacheMissing();
+  assert.equal(timers.size, 0);
+  settingsTab.hide();
+  assert.match(await manual, /已停止/);
+  plugin.settings.autoCacheCovers = false;
+  art.scheduleCaching();
+  assert.equal(timers.size, 0);
+  cached.delete(meta);
+  assert.match(await art.cacheMissing(), /已补齐 1 张/);
+  plugin.settings.autoCacheCovers = true;
+  art.scheduleCaching();
+  art.destroy();
+  assert.equal(timers.size, 0);
 }
 async function verifyMissingSign() {
   const plugin = await start(false);
@@ -321,6 +405,7 @@ async function verifyAutoplayNext(plugin) {
   assert.deepEqual(played.slice(-2), [next.name, last.name]);
   await video.finish();
   assert.deepEqual(opened, [next.name, last.name]);
+  plugin.art.destroy();
 }
 async function verifyGallerySearch(desktop) {
   const events = {};
@@ -647,6 +732,9 @@ async function verifyAuthorNavigation(plugin) {
   verifyPlatformRows(phone);
   await verifyOfflineGallery(await start(true));
   await verifyOfflineGallery(await start(false));
+  await verifyPlaybackCovers(true);
+  await verifyPlaybackCovers(false);
+  console.log('Passed: delayed playback cover caching, single job, scope, retry, manual controls and cleanup.');
   console.log('Passed: gallery, Dynamic Views and sidebar use local covers only, including misses and stale entries.');
   console.log('Passed: platform row navigation, native controls, modifiers and folders without gallery links.');
   await verifyAuthorNavigation(pc);

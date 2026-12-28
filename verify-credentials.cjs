@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict'), fs = require('node:fs');
-const source = ['planner.js', 'openlist.js', 'settings.js', 'sync.js'].map(f => fs.readFileSync(f, 'utf8')).join('\n');
+const source = ['planner.js', 'openlist.js', 'settings.js', 'sync.js', 'cover-cache.js'].map(f => fs.readFileSync(f, 'utf8')).join('\n');
 const origin = 'https://media.example.com', root = '/media', auth = 'openlist-api-session';
 const legacy = { origin, token: 'legacy-token', nfoRoot: root, nfoDirectory: '/private/nfo' };
 const values = new Map([[auth, JSON.stringify(legacy)], ['openlist-token', 'unrelated']]);
@@ -41,11 +41,12 @@ const plugin = {
     remove: async () => { shared = null; },
   } } },
   manifest: { dir: '.obsidian/plugins/openlist-pilot' }, settings: {}, sync: { root },
-  saveData: async data => { saved = data; }, registerEvent() {}, art: { refresh() {} },
+  saveData: async data => { saved = data; }, registerEvent() {},
+  art: { refresh() {}, stopCaching() { this.caching?.controller.abort(); } },
 };
 const platform = { isDesktopApp: true };
 const api = new Function('require', 'SERVER', 'KEY', 'linkKey', 'Platform', 'Notice', 'store', 'test', source +
-  '\nsecretStore=store; authenticate=test; return {migrateSession, storedSession, VaultCredentials, addConnectionSettings};')(
+  '\nsecretStore=store; authenticate=test; return {migrateSession, storedSession, VaultCredentials, addConnectionSettings, addCoverSettings};')(
   name => name === 'obsidian' ? obsidian : require(name), origin, 'links', () => 'links', platform,
   class { constructor(message) { notice = message; } }, store,
   async (server, scope, token) => {
@@ -91,18 +92,25 @@ const save = () => buttons.get('测试连接并保存').click();
   assert.equal(notice, '认证失败。');
   assert.equal(api.storedSession(origin).token, legacy.token);
   store.setSecret('new-key', 'valid-token');
-  plugin.art.caching = new AbortController();
+  plugin.art.caching = { controller: new AbortController(), automatic: true };
+  api.addCoverSettings(tab, {});
+  const auto = fields.get('播放时自动补齐本机封面');
+  assert.equal(auto.value, true);
+  await auto.change(false);
+  assert(plugin.art.caching.controller.signal.aborted);
+  assert.equal(saved.autoCacheCovers, false);
+  plugin.art.caching = { controller: new AbortController(), automatic: false };
   const saveData = plugin.saveData;
   plugin.saveData = async () => { throw Error('disk error'); };
   await save();
   assert.equal(api.storedSession(origin).token, legacy.token);
-  assert(!plugin.art.caching.signal.aborted);
+  assert(!plugin.art.caching.controller.signal.aborted);
   plugin.saveData = saveData;
   await save();
-  assert(plugin.art.caching.signal.aborted);
+  assert(plugin.art.caching.controller.signal.aborted);
   assert.equal(api.storedSession(origin).token, 'valid-token');
   assert.equal(api.storedSession(origin).nfoDirectory, legacy.nfoDirectory);
-  assert.deepEqual(saved, { server: origin, root, mount: root, autoplay: true, autoplayNext: false });
+  assert.deepEqual(saved, { server: origin, root, mount: root, autoplay: true, autoplayNext: false, autoCacheCovers: false });
   assert.equal(shared, undefined);
   await fields.get('通过 iCloud 共享播放授权').change(true);
   assert.deepEqual(JSON.parse(shared), { origin, mount: root, token: 'valid-token', signs: {} });
@@ -137,9 +145,9 @@ const save = () => buttons.get('测试连接并保存').click();
   assert.equal(api.storedSession(origin), null);
   store.setSecret('new-key', 'restored');
   await plugin.sharing.publish();
-  plugin.art.caching = new AbortController();
+  plugin.art.caching = { controller: new AbortController(), automatic: true };
   await buttons.get('解除令牌绑定').click();
-  assert(plugin.art.caching.signal.aborted);
+  assert(plugin.art.caching.controller.signal.aborted);
   assert.equal(shared, null);
   assert.equal(values.get('new-key'), 'restored');
   assert.equal(api.storedSession(origin), null);

@@ -106,6 +106,11 @@ class LiveArtwork {
     else el.style.removeProperty('--ol-loaded-image');
     delete el.dataset.olArt;
   }
+  showCover(entry, blob) {
+    if (!blob || !entry?.users.size || entry.url) return;
+    entry.url = URL.createObjectURL(blob);
+    for (const user of entry.users) this.paint(user, entry);
+  }
   enter(row) {
     if (row.entry || !row.el.isConnected) return;
     let entry = this.entries.get(row.key);
@@ -113,11 +118,8 @@ class LiveArtwork {
       entry = { users: new Set() };
       this.entries.set(row.key, entry);
       // Visibility changes may only read local data, even on a cache miss.
-      this.cache.read(row.m).then(blob => {
-        if (!blob || !entry.users.size) return;
-        entry.url = URL.createObjectURL(blob);
-        for (const user of entry.users) this.paint(user, entry);
-      }).catch(() => {}); // Storage unavailable: keep the original placeholder.
+      this.cache.read(row.m).then(blob => this.showCover(entry, blob))
+        .catch(() => {}); // Storage unavailable: keep the original placeholder.
     }
     row.entry = entry;
     entry.users.add(row);
@@ -134,9 +136,12 @@ class LiveArtwork {
       this.entries.delete(row.key);
     }
   }
+  coverKey(m) {
+    return JSON.stringify([m?.openlist_id, m?.source, m?.openlist_stamp]);
+  }
   watch(el, m) {
     const id = m?.openlist_id, old = this.nodes.get(el);
-    const key = JSON.stringify([id, m?.source, m?.openlist_stamp]);
+    const key = this.coverKey(m);
     if (old?.key === key) return;
     if (old) this.drop(el);
     if (!validId(id)) return;
@@ -152,7 +157,25 @@ class LiveArtwork {
     el.style.removeProperty('--ol-progress');
     delete el.dataset.olDuration;
   }
-  async cacheMissing(notify) {
+  scheduleCaching() {
+    if (this.closed || this.plugin.settings.autoCacheCovers === false || this.caching || this.cacheTimer != null) return;
+    this.cacheTimer = setTimeout(() => {
+      this.cacheTimer = null;
+      if (this.plugin.settings.autoCacheCovers !== false) {
+        this.cacheMissing(true).catch(() => {}); // Retry on the next playback without interrupting this one.
+      }
+    }, 5000);
+  }
+  stopCaching() {
+    clearTimeout(this.cacheTimer);
+    this.cacheTimer = null;
+    this.caching?.controller.abort();
+  }
+  async cacheMissing(automatic = false) {
+    if (this.closed || this.caching) return;
+    // A manual run takes precedence over a pending playback timer.
+    clearTimeout(this.cacheTimer);
+    this.cacheTimer = null;
     const { app, sync } = this.plugin;
     const root = sync.root;
     const notes = [];
@@ -166,14 +189,15 @@ class LiveArtwork {
         // Skip invalid mappings and notes from other servers.
       }
     }
-    this.caching = new AbortController();
-    const { signal } = this.caching;
+    const job = this.caching = { automatic, controller: new AbortController() };
+    const { signal } = job.controller;
     let added = 0, failed = 0;
     try {
       for (const [i, m] of notes.entries()) {
         if (signal.aborted) break;
-        notify(`正在检查封面 ${i + 1} / ${notes.length}，已补齐 ${added} 张`);
-        if (await this.cache.read(m) || signal.aborted) continue;
+        job.progress = `正在检查封面 ${i + 1} / ${notes.length}，已补齐 ${added} 张`;
+        this.onCacheChange?.(job);
+        if (await this.cache.has(m) || signal.aborted) continue;
         const blob = await this.fetchCover(m, signal).catch(() => null);
         if (signal.aborted) break;
         if (!blob) {
@@ -182,11 +206,12 @@ class LiveArtwork {
         }
         await this.cache.write(m, blob);
         added++;
+        this.showCover(this.entries.get(this.coverKey(m)), blob);
       }
       return `${signal.aborted ? '已停止。' : ''}已补齐 ${added} 张本机封面，${failed} 张获取失败。`;
     } finally {
       this.caching = null;
-      if (added && !this.closed) this.refresh();
+      this.onCacheChange?.(null);
     }
   }
   async fetchCover(m, signal) {
@@ -211,7 +236,7 @@ class LiveArtwork {
       try {
         return await fetcher(attempt.signal);
       } catch {
-        // Try the next source only during this explicit cache operation.
+        // Try the next source only during a cache operation.
       } finally {
         clearTimeout(timeout);
         signal.removeEventListener('abort', cancel);
@@ -259,7 +284,8 @@ class LiveArtwork {
   }
   destroy() {
     this.closed = true;
-    this.caching?.abort();
+    this.onCacheChange = null;
+    this.stopCaching();
     this.cache.close();
     this.observer.disconnect();
     for (const el of this.nodes.keys()) this.drop(el);

@@ -104,6 +104,7 @@ function addConnectionSettings(tab, el) {
           root: scope,
           autoplay: plugin.settings.autoplay !== false,
           autoplayNext: plugin.settings.autoplayNext === true,
+          autoCacheCovers: plugin.settings.autoCacheCovers !== false,
         };
         const previous = localBinding();
         if (!temporary) {
@@ -118,7 +119,7 @@ function addConnectionSettings(tab, el) {
           throw error;
         }
         // Cover fallbacks build URLs lazily. Stop using the previous connection's signatures.
-        plugin.art.caching?.abort();
+        plugin.art.stopCaching();
         if (temporary) temporarySession = session;
         plugin.settings = next;
         SERVER = origin;
@@ -163,7 +164,7 @@ function addConnectionSettings(tab, el) {
             return new Notice('解除绑定失败，请检查本机钥匙串。');
           }
         }
-        plugin.art.caching?.abort();
+        plugin.art.stopCaching();
         plugin.mobileMedia?.reset();
         plugin.art.refresh();
         tab.display();

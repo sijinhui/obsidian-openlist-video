@@ -456,7 +456,9 @@ class VideoSync {
 }
 class SyncSettings extends PluginSettingTab {
   hide() {
-    this.plugin.art.caching?.abort();
+    const { art } = this.plugin;
+    art.onCacheChange = null;
+    if (art.caching && !art.caching.automatic) art.stopCaching();
   }
   display() {
     const el = this.containerEl;
@@ -660,7 +662,9 @@ class SyncDialog extends Modal {
       });
       if (r.changed) {
         el.createEl('p', {
-          text: `匹配海报 ${r.posters} 张。需要离线浏览时，请在插件设置中点「补齐本机封面」。`,
+          text: `匹配海报 ${r.posters} 张。` + (this.sync.plugin.settings.autoCacheCovers !== false
+            ? '下次播放时会自动补齐本机封面，也可在插件设置中手动补齐。'
+            : '需要离线浏览时，请在插件设置中点「补齐本机封面」。'),
         });
       }
       if (r.nfoRead || r.nfoFailed) {

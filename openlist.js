@@ -132,7 +132,7 @@ class VaultCredentials {
 }
 
 // Reuse synced signatures first. For missing or expired signatures, share a
-// short-lived directory listing for playback and explicit cover downloads.
+// short-lived directory listing for playback and cover downloads.
 class MobileMedia {
   constructor(plugin) {
     this.plugin = plugin;
