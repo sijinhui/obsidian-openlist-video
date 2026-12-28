@@ -173,6 +173,33 @@
 .ol-video-detail .ol-author,.ol-video-detail button.ol-action[aria-pressed=true],.ol-video-detail button.ol-resume {color:light-dark(#007ba6,#5ed2ff);background:color-mix(in srgb,#00aeec 12%,transparent)}
 .ol-video-detail button.ol-author {cursor:pointer;max-width:100%;overflow-wrap:anywhere}
 .ol-video-detail button.ol-author:is(:hover,:focus-visible) {background:color-mix(in srgb,#00aeec 22%,transparent)}
+.ol-author-group {display:inline-flex;max-width:100%;gap:2px;align-items:stretch}
+.ol-video-detail .ol-author-group button.ol-author {min-width:0;border-radius:7px 3px 3px 7px}
+.ol-author-group .ol-author span:nth-child(2) {min-width:0}
+:is(.ol-author-group,.ol-follow-row) button.ol-follow {
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  min-width:30px;min-height:28px;height:auto;padding:5px;border:0;box-shadow:none;
+  color:var(--text-muted);background:var(--background-secondary);border-radius:3px 7px 7px 3px;cursor:pointer
+}
+button.ol-follow svg {width:16px;height:16px}
+:is(.ol-author-group,.ol-follow-row) button.ol-follow[aria-pressed=true] {
+  color:light-dark(#a66700,#ffcb76);background:color-mix(in srgb,#e8a61c 13%,transparent)
+}
+button.ol-follow[aria-pressed=true] svg {fill:currentColor}
+.ol-authors-page .metadata-container {display:none!important}
+.ol-follow-list .ol-follow-note {color:var(--text-muted);font-size:var(--font-ui-small);font-weight:400}
+.ol-follow-list > .ol-follow-note {margin:0 0 12px}
+.ol-follow-row {display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--background-modifier-border)}
+.ol-follow-row button.ol-follow {border-radius:7px;width:36px;height:36px}
+.ol-follow-row button.ol-follow-open {
+  display:flex;flex:1;min-width:0;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;
+  white-space:normal;text-align:start;height:auto;min-height:44px;padding:8px;box-shadow:none;
+  border:0;background:transparent;color:var(--text-normal);cursor:pointer
+}
+.ol-follow-name {overflow-wrap:anywhere;font-weight:600;font-size:var(--font-text-size)}
+:is(.ol-author-group,.ol-follow-row) button.ol-follow:is(:hover,:focus-visible),
+.ol-follow-row button.ol-follow-open:is(:hover,:focus-visible) {background:var(--background-modifier-hover)}
+.is-mobile :is(.ol-author-group,.ol-follow-row) button.ol-follow {min-height:40px;min-width:40px}
 .ol-video-detail button.ol-action {cursor:pointer;padding:7px 11px;font-weight:570;color:var(--text-normal)}
 .ol-video-detail button.ol-action:hover {background:var(--background-modifier-hover)}
 .ol-video-detail button.ol-action[aria-pressed=true]:first-child {color:light-dark(#b67200,#ffcb76);background:color-mix(in srgb,#e8a61c 13%,transparent)}

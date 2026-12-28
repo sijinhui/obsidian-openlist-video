@@ -35,6 +35,10 @@ class Plugin extends Component {
   addSettingTab(tab) { this.settingsTab = tab; tab.plugin = this; }
   addCommand() { assert(!this.mobileMedia); }
   registerMarkdownCodeBlockProcessor(type, render) {
+    if (type === 'openlist-authors') {
+      this.renderAuthors = render;
+      return;
+    }
     assert.equal(type, 'openlist-video');
     this.render = render;
   }
@@ -66,7 +70,7 @@ const fetch = async (url, opts) => {
     { total: 1, content: [{ name: '视频.mp4', is_dir: false, sign: 'renewed' }] };
   return { ok: true, json: async () => ({ code: 200, data }) };
 };
-async function start(desktop, workspace = {}, timers = globalThis) {
+async function start(desktop, workspace = {}, timers = globalThis, services = {}) {
   const module = {};
   const obsidian = {
     Platform: { isDesktopApp: desktop }, Plugin, MarkdownRenderChild: Component, Modal: Component,
@@ -85,7 +89,7 @@ async function start(desktop, workspace = {}, timers = globalThis) {
   const p = new module.exports();
   p.doc = doc;
   p.manifest = manifest;
-  p.app = { ...app, workspace: { ...app.workspace, containerEl: {}, ...workspace }, secretStorage: desktop ? storage : undefined };
+  p.app = { ...app, ...services, workspace: { ...app.workspace, containerEl: {}, ...workspace }, secretStorage: desktop ? storage : undefined };
   p.loadData = async () => ({ ...config });
   await p.onload();
   return p;
@@ -141,7 +145,8 @@ class Element {
   removeAttribute(key) { delete this[key]; }
   get shell() { return this.children.find(c => c.options.cls === 'ol-player-shell'); }
   get startButton() { return this.shell.children.find(c => c.options.cls === 'ol-start'); }
-  setAttribute() {} setText(t) { this.text = t; } before() {} remove() {}
+  empty() { this.children = []; }
+  setAttribute(key, value) { this[key] = value; } setText(t) { this.text = t; } before() {} remove() {}
 }
 async function verifyOfflineGallery(plugin) {
   const { art } = plugin;
@@ -615,6 +620,78 @@ function verifyPlatformRows(plugin) {
   row.querySelector = () => null;
   assert.deepEqual(click('icon'), []);
 }
+async function verifyFollowing(desktop) {
+  const path = '01.视频视图/我的作者.md';
+  const first = { ...note, meta: { ...meta, title: '旧作', author: ' 小王、老李、小王', favorite: true, published: '2025-02-01' } };
+  const notes = [first, { path: '00.视频收藏/其他.md', meta: { ...meta, author: '小王子' } }];
+  const events = {};
+  const on = (type, fn) => (events[type] ??= []).push(fn);
+  const changed = file => events.changed.forEach(fn => fn(file));
+  let page, directory, readOnly = false;
+  const services = {
+    vault: {
+      adapter, on, getMarkdownFiles: () => notes,
+      getFileByPath: p => p === path ? page : null,
+      getAbstractFileByPath: p => p === '01.视频视图' ? directory : null,
+      createFolder: async p => { assert.equal(p, '01.视频视图'); directory = true; },
+      create: async (p, text) => {
+        assert(directory && !page);
+        assert.equal(p, path);
+        assert(text.includes('```openlist-authors'));
+        page = { path, meta: { openlist_following: JSON.parse(text.match(/openlist_following: (.*)/)[1]) } };
+      },
+    },
+    metadataCache: { on, getFileCache: file => ({ frontmatter: file.meta }) },
+    fileManager: { processFrontMatter: async (file, apply) => {
+      assert.equal(file, page);
+      if (readOnly) throw Error('read-only');
+      apply(file.meta);
+    } },
+  };
+  const plugin = await start(desktop, {}, globalThis, services);
+  const player = () => {
+    const el = new Element();
+    plugin.makeDetails(new Component(), el, first, first.meta, id);
+    return el.children[0].children.filter(c => c.options.cls === 'ol-author-group').map(c => c.children[1]);
+  };
+  const [wang, li] = player(), [another] = player();
+  assert.equal(wang['aria-pressed'], 'false');
+  await Promise.all([wang.onclick(click), li.onclick(click)]);
+  assert.deepEqual(page.meta.openlist_following, ['小王', '老李']);
+  assert.equal(another['aria-pressed'], 'true');
+  const el = new Element();
+  plugin.renderAuthors('', el, { addChild: noop, sourcePath: path });
+  const rows = () => el.children[0].children.slice(1);
+  assert.equal(rows().length, 2);
+  const latest = { path: '00.视频收藏/新作.md', meta: { ...meta, openlist_id: '3333333333333333',
+    title: '新作', author: ['小王', '小张'], published: '2026-01-01' } };
+  notes.push(latest);
+  changed(latest);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const [open, star] = rows()[0].children;
+  assert.equal(open.children[0].options.text, '小王');
+  assert.equal(open.children[1].options.text, '2 个视频 · 2026-01-01');
+  open.onclick(click);
+  assert.deepEqual(picker.getSuggestions('').map(v => v.title), ['新作', '旧作']);
+  await star.onclick(click);
+  assert.deepEqual(page.meta.openlist_following, ['老李']);
+  assert.equal(wang['aria-pressed'], 'false');
+  assert.equal(another['aria-pressed'], 'false');
+  assert.equal(first.meta.favorite, true);
+  readOnly = true;
+  await li.onclick(click);
+  assert.match(notice, /关注名单保存失败/);
+  assert.equal(li['aria-pressed'], 'true');
+  readOnly = false;
+  page.meta.openlist_following = [];
+  changed(page);
+  assert.equal(li['aria-pressed'], 'false');
+  assert.equal(rows().length, 0);
+  page.meta = { title: '同名的私人笔记' };
+  await wang.onclick(click);
+  assert.deepEqual(page.meta, { title: '同名的私人笔记' });
+  assert.equal(wang['aria-pressed'], 'false');
+}
 async function verifyAuthorNavigation(plugin) {
   const current = { ...meta, author: ' 小王、老李、 小王 ' };
   const other = { openlist_id: '1111111111111111', author: ['小王', '小张'], title: '第一集', published: '2025-01-01' };
@@ -636,7 +713,8 @@ async function verifyAuthorNavigation(plugin) {
   };
   const el = new Element();
   instance.makeDetails(new Component(), el, notes[0], current, id);
-  const buttons = el.children[0].children.filter(child => child.tagName === 'button');
+  const buttons = el.children[0].children.filter(child => child.options.cls === 'ol-author-group')
+    .map(group => group.children[0]);
   assert.deepEqual(buttons.map(b => b.children[1].options.text), ['小王', '老李']);
   const event = { preventDefault: noop, stopPropagation: noop };
   await buttons[0].onclick(event);
@@ -739,6 +817,9 @@ async function verifyAuthorNavigation(plugin) {
   console.log('Passed: platform row navigation, native controls, modifiers and folders without gallery links.');
   await verifyAuthorNavigation(pc);
   await verifyAuthorNavigation(phone);
+  await verifyFollowing(true);
+  await verifyFollowing(false);
+  console.log('Passed: independent author follows, offline list, sync updates, write errors and conflicts on desktop and mobile.');
   await verifyAutoplayNext(await start(true));
   await verifyAutoplayNext(await start(false));
   console.log('Passed: opt-in autoplay next, pause, embeds, tab changes, progress, ordering and end of folder on desktop and mobile.');

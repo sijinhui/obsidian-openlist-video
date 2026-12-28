@@ -47,15 +47,19 @@ function videoAuthors(value) {
   return [...new Set(names)];
 }
 
-function otherVideosByAuthor(app, author, currentId) {
-  const videos = [];
+function* libraryVideos(app, currentId) {
   for (const file of app.vault.getMarkdownFiles()) {
     if (!file.path.startsWith(FOLDER)) continue;
     const m = app.metadataCache.getFileCache(file)?.frontmatter;
     if (!validId(m?.openlist_id) || m.openlist_id === currentId) continue;
-    if (!videoAuthors(m.author).includes(author)) continue;
-    const title = String(m.title || file.basename);
-    videos.push({ file, title, meta: m });
+    yield { file, title: String(m.title || file.basename), meta: m };
+  }
+}
+
+function videosByAuthor(app, author, currentId) {
+  const videos = [];
+  for (const video of libraryVideos(app, currentId)) {
+    if (videoAuthors(video.meta.author).includes(author)) videos.push(video);
   }
   return videos.sort((a, b) =>
     String(b.meta.published || '').localeCompare(String(a.meta.published || '')) ||
@@ -64,11 +68,11 @@ function otherVideosByAuthor(app, author, currentId) {
 }
 
 class AuthorVideos extends SuggestModal {
-  constructor(app, author, videos) {
+  constructor(app, author, videos, other = false) {
     super(app);
     this.videos = videos;
     this.limit = videos.length;
-    this.setPlaceholder(`${author} 的其他视频（${videos.length}）· 搜索标题`);
+    this.setPlaceholder(`${author} 的${other ? '其他' : ''}视频（${videos.length}）· 搜索标题`);
     this.emptyStateText = '没有匹配的视频';
   }
   getSuggestions(query) {
@@ -297,6 +301,7 @@ module.exports = class OpenListPilot extends Plugin {
     this.playback = new NotePlayback(this);
     this.sync = new VideoSync(this);
     this.sync.init();
+    this.following = new AuthorFollowing(this);
     notebookNavigator.register(this);
     this.gallery = registerGalleryNavigation(this);
     this.art = new LiveArtwork(this);
@@ -452,24 +457,26 @@ module.exports = class OpenListPilot extends Plugin {
   }
   makeDetails(child, el, file, meta, id) {
     const bar = el.createDiv({ cls: 'ol-info' });
-    const badge = (icon, text, style = '', tag = 'span') => {
+    const badge = (icon, text, style = '', tag = 'span', parent = bar) => {
       if (!text) return;
-      const x = bar.createEl(tag, { cls: 'ol-chip ' + style });
+      const x = parent.createEl(tag, { cls: 'ol-chip ' + style });
       if (icon) setIcon(x.createSpan(), icon);
       x.createSpan({ text: String(text) });
       return x;
     };
     badge('tv-minimal-play', meta.platform, 'ol-platform');
     for (const author of videoAuthors(meta.author)) {
-      const button = badge('user-round', author, 'ol-author', 'button');
+      const group = bar.createSpan({ cls: 'ol-author-group' });
+      const button = badge('user-round', author, 'ol-author', 'button', group);
+      this.following.addStar(group, author, child);
       button.setAttribute('aria-label', `查看「${author}」的视频`);
       setIcon(button.createSpan(), 'chevron-right');
       child.registerDomEvent(button, 'click', async (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         if (await notebookNavigator.revealAuthor(this.app, author, meta.author)) return;
-        const videos = otherVideosByAuthor(this.app, author, id);
-        if (videos.length) new AuthorVideos(this.app, author, videos).open();
+        const videos = videosByAuthor(this.app, author, id);
+        if (videos.length) new AuthorVideos(this.app, author, videos, true).open();
         else new Notice(`收藏中暂无「${author}」的其他视频。`);
       });
     }
